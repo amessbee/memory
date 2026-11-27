@@ -1,0 +1,174 @@
+package com.mudassir.memory
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.LibraryMusic
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.compose.LifecycleStartEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.mudassir.memory.audio.RetentionHold
+import com.mudassir.memory.service.RecorderService
+import com.mudassir.memory.service.RecorderStatus
+import com.mudassir.memory.ui.ClipViewModel
+import com.mudassir.memory.ui.MemoryTheme
+import com.mudassir.memory.ui.RecordScreen
+import com.mudassir.memory.ui.SavedScreen
+import com.mudassir.memory.ui.SavedViewModel
+import com.mudassir.memory.ui.SettingsScreen
+import kotlinx.coroutines.launch
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
+        // Don't delete old blocks while someone is looking at them.
+        lifecycle.addObserver(object : DefaultLifecycleObserver {
+            override fun onStart(owner: LifecycleOwner) = RetentionHold.acquire()
+            override fun onStop(owner: LifecycleOwner) = RetentionHold.release()
+        })
+        setContent { MemoryTheme { MemoryRoot() } }
+    }
+}
+
+private enum class Tab(val label: String, val icon: ImageVector) {
+    Record("Record", Icons.Filled.GraphicEq),
+    Saved("Saved", Icons.Filled.LibraryMusic),
+    Settings("Settings", Icons.Filled.Settings),
+}
+
+private fun hasMicPermission(context: Context) =
+    ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MemoryRoot() {
+    val context = LocalContext.current
+    val app = context.memoryApp
+    val clipVm: ClipViewModel = viewModel()
+    val savedVm: SavedViewModel = viewModel()
+    val status by RecorderStatus.state.collectAsStateWithLifecycle()
+    val level by RecorderStatus.level.collectAsStateWithLifecycle()
+    val snackbar = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    var tab by rememberSaveable { mutableIntStateOf(Tab.Record.ordinal) }
+    var confirmStop by remember { mutableStateOf(false) }
+    var blockMinutes by remember { mutableIntStateOf(app.prefs.blockMinutes) }
+
+    LaunchedEffect(clipVm) { clipVm.messages.collect { snackbar.showSnackbar(it) } }
+
+    fun startRecording() {
+        app.prefs.wantRecording = true
+        RecorderService.start(context)
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        if (hasMicPermission(context)) {
+            startRecording()
+        } else {
+            scope.launch { snackbar.showSnackbar("Memory needs microphone access to record.") }
+        }
+    }
+
+    val requestStart: () -> Unit = {
+        val needed = buildList {
+            add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.POST_NOTIFICATIONS)
+        }.filter { ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED }
+        if (needed.isEmpty()) startRecording() else permissionLauncher.launch(needed.toTypedArray())
+    }
+
+    // Opening the app resumes recording if it was on (e.g. after a reboot on Android 14+).
+    LifecycleStartEffect(Unit) {
+        blockMinutes = app.prefs.blockMinutes
+        if (app.prefs.wantRecording && !RecorderStatus.state.value.running && hasMicPermission(context)) {
+            RecorderService.start(context)
+        }
+        onStopOrDispose { }
+    }
+
+    Scaffold(
+        topBar = { TopAppBar(title = { Text(if (tab == Tab.Record.ordinal) "Memory" else Tab.entries[tab].label) }) },
+        snackbarHost = { SnackbarHost(snackbar) },
+        bottomBar = {
+            NavigationBar {
+                Tab.entries.forEach { t ->
+                    NavigationBarItem(
+                        selected = tab == t.ordinal,
+                        onClick = {
+                            tab = t.ordinal
+                            blockMinutes = app.prefs.blockMinutes
+                        },
+                        icon = { Icon(t.icon, contentDescription = null) },
+                        label = { Text(t.label) },
+                    )
+                }
+            }
+        },
+    ) { padding ->
+        when (Tab.entries[tab]) {
+            Tab.Record -> RecordScreen(
+                vm = clipVm,
+                status = status,
+                level = level,
+                blockMinutes = blockMinutes,
+                onStart = requestStart,
+                onStop = { confirmStop = true },
+                contentPadding = padding,
+            )
+            Tab.Saved -> SavedScreen(savedVm, padding)
+            Tab.Settings -> SettingsScreen(padding, onMessage = { scope.launch { snackbar.showSnackbar(it) } })
+        }
+    }
+
+    if (confirmStop) {
+        AlertDialog(
+            onDismissRequest = { confirmStop = false },
+            title = { Text("Stop recording?") },
+            text = { Text("Moments won't be caught until you start again. What's already recorded stays available to clip.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmStop = false
+                    app.prefs.wantRecording = false
+                    RecorderService.stop(context)
+                }) { Text("Stop") }
+            },
+            dismissButton = { TextButton(onClick = { confirmStop = false }) { Text("Keep recording") } },
+        )
+    }
+}
