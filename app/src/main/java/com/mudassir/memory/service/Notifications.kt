@@ -20,9 +20,12 @@ object Notifications {
     const val CHANNEL_RECORDING = "recording"
     const val CHANNEL_RECORDING_QUIET = "recording_quiet"
     const val CHANNEL_ALERTS = "alerts"
+    const val CHANNEL_STORAGE = "storage"
 
     const val ID_RECORDING = 1
     const val ID_RESUME = 2
+    const val ID_TRASH_REMINDER = 3
+    const val ID_TRASH_CLEANED = 4
 
     fun createChannels(context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java)
@@ -39,6 +42,9 @@ object Notifications {
                 NotificationChannel(CHANNEL_ALERTS, "Recording paused", NotificationManager.IMPORTANCE_DEFAULT).apply {
                     description = "Tells you when recording stopped and needs a tap to resume"
                 },
+                NotificationChannel(CHANNEL_STORAGE, "Storage reminders", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                    description = "Reminds you to empty Memory's trash when it gets big or the phone is low on space"
+                },
             ),
         )
     }
@@ -47,7 +53,7 @@ object Notifications {
         NotificationCompat.Builder(context, if (showStatusIcon) CHANNEL_RECORDING else CHANNEL_RECORDING_QUIET)
             .setSmallIcon(R.drawable.ic_stat_mic)
             .setContentTitle("Catching moments")
-            .setContentText("Keeping the last $blockMinutes–${blockMinutes * 2} min · tap to clip")
+            .setContentText("Tap to find and clip a moment")
             .setContentIntent(openAppIntent(context))
             .setOngoing(true)
             .setSilent(true)
@@ -61,11 +67,7 @@ object Notifications {
 
     /** Android 14+ won't let an app start the microphone from the background, so we ask for a tap. */
     fun showResumePrompt(context: Context, reason: String = "Tap to start catching moments again") {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            return
-        }
+        if (!canNotify(context)) return
         val notification = NotificationCompat.Builder(context, CHANNEL_ALERTS)
             .setSmallIcon(R.drawable.ic_stat_mic)
             .setContentTitle("Memory is not recording")
@@ -80,10 +82,48 @@ object Notifications {
         NotificationManagerCompat.from(context).cancel(ID_RESUME)
     }
 
+    fun showTrashReminder(context: Context, title: String, text: String) =
+        showStorage(context, ID_TRASH_REMINDER, title, text)
+
+    /** Separate from the reminder so it stays until the user has seen it. */
+    fun showTrashCleaned(context: Context, text: String) =
+        showStorage(context, ID_TRASH_CLEANED, "Memory freed up space", text)
+
+    fun cancelTrashReminder(context: Context) {
+        NotificationManagerCompat.from(context).cancel(ID_TRASH_REMINDER)
+    }
+
+    private fun showStorage(context: Context, id: Int, title: String, text: String) {
+        if (!canNotify(context)) return
+        val notification = NotificationCompat.Builder(context, CHANNEL_STORAGE)
+            .setSmallIcon(R.drawable.ic_stat_mic)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentIntent(openTrashIntent(context))
+            .setAutoCancel(true)
+            .build()
+        NotificationManagerCompat.from(context).notify(id, notification)
+    }
+
+    private fun canNotify(context: Context): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+
     private fun openAppIntent(context: Context): PendingIntent = PendingIntent.getActivity(
         context,
         0,
         Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
+    /** Its own request code, so the extra isn't merged into [openAppIntent]. */
+    private fun openTrashIntent(context: Context): PendingIntent = PendingIntent.getActivity(
+        context,
+        1,
+        Intent(context, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            .putExtra(MainActivity.EXTRA_OPEN_TAB, MainActivity.TAB_TRASH),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 }

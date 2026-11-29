@@ -4,8 +4,10 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
@@ -21,14 +23,25 @@ import com.mudassir.memory.audio.RecorderEngine
 import com.mudassir.memory.data.ClipNames
 import com.mudassir.memory.data.NothingRecordedException
 import com.mudassir.memory.memoryApp
+import com.mudassir.memory.ml.SpeakerStatus
+import com.mudassir.memory.ml.SpeakerTagger
+import com.mudassir.memory.ml.VoiceMemory
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /** Foreground service that keeps the microphone recording into the rolling buffer. */
 class RecorderService : Service() {
     private var engine: RecorderEngine? = null
+    private var tagger: SpeakerTagger? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** Speaker colours can pause while Battery Saver is on (a setting). */
+    private val powerSaveReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = syncSpeakerTagger()
+    }
+    private var powerSaveRegistered = false
 
     private val engineListener = object : RecorderEngine.Listener {
         override fun onMicAvailable(available: Boolean) {
@@ -39,6 +52,10 @@ class RecorderService : Service() {
 
         override fun onLevel(level: Float) {
             RecorderStatus.level.value = level
+        }
+
+        override fun onStorageChanged() {
+            checkStorage()
         }
 
         override fun onFatalError(message: String) {
@@ -63,7 +80,12 @@ class RecorderService : Service() {
                 return if (engine != null) START_STICKY else START_NOT_STICKY
             }
             ACTION_UPDATE_NOTIFICATION -> {
-                if (engine != null) enterForeground() else stopSelf()
+                if (engine != null) {
+                    enterForeground()
+                    syncSpeakerTagger()
+                } else {
+                    stopSelf()
+                }
             }
             else -> {
                 // ACTION_START, or a null intent when Android restarts us after killing the process.
@@ -93,6 +115,51 @@ class RecorderService : Service() {
         RecorderStatus.state.value = RecorderStatus.State(running = true, sinceMs = System.currentTimeMillis())
         val prefs = memoryApp.prefs
         engine = RecorderEngine(memoryApp.store, { prefs.blockMs }, engineListener).also { it.start() }
+        if (!powerSaveRegistered) {
+            ContextCompat.registerReceiver(
+                this,
+                powerSaveReceiver,
+                IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            powerSaveRegistered = true
+        }
+        syncSpeakerTagger()
+        checkStorage()
+    }
+
+    /** Starts or stops speaker colouring to match Settings (and Battery Saver, if chosen there). */
+    private fun syncSpeakerTagger() {
+        val prefs = memoryApp.prefs
+        val running = engine
+        val batterySaver = prefs.pauseColorsOnBatterySaver && getSystemService(PowerManager::class.java).isPowerSaveMode
+        val wanted = running != null && prefs.speakerColors && !batterySaver
+        if (running != null && wanted && tagger == null) {
+            tagger = SpeakerTagger(assets, VoiceMemory.file(this)) { prefs.speakerSettings }.also {
+                it.start()
+                running.tap = it
+            }
+        } else if (!wanted && tagger != null) {
+            running?.tap = null
+            tagger?.stop()
+            tagger = null
+        }
+        val paused = running != null && prefs.speakerColors && batterySaver
+        SpeakerStatus.update { it.copy(pausedForBattery = paused) }
+    }
+
+    private fun unregisterPowerSave() {
+        if (powerSaveRegistered) {
+            unregisterReceiver(powerSaveReceiver)
+            powerSaveRegistered = false
+        }
+    }
+
+    private fun checkStorage() {
+        val app = memoryApp
+        app.scope.launch(Dispatchers.IO) {
+            runCatching { StorageWatch.check(app) }.onFailure { Log.w(TAG, "Storage check failed", it) }
+        }
     }
 
     /** Returns false when Android refuses (e.g. microphone service started from the background on 14+). */
@@ -115,6 +182,8 @@ class RecorderService : Service() {
     private fun stopRecording() {
         engine?.requestStop()
         engine = null
+        unregisterPowerSave()
+        syncSpeakerTagger()
         releaseWakeLock()
         RecorderStatus.state.value = RecorderStatus.State()
         RecorderStatus.level.value = 0f
@@ -160,6 +229,8 @@ class RecorderService : Service() {
     override fun onDestroy() {
         engine?.requestStop()
         engine = null
+        unregisterPowerSave()
+        syncSpeakerTagger()
         releaseWakeLock()
         RecorderStatus.state.value = RecorderStatus.State()
         RecorderStatus.level.value = 0f

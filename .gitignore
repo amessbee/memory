@@ -15,5 +15,9 @@ captures/
 *.dex
 *.class
 
+# Speech models and sherpa-onnx library, downloaded by app/build.gradle.kts.
+/ml/
+
 # Keep the Gradle wrapper jar even though other jars are ignored above.
 !gradle/wrapper/gradle-wrapper.jar
+__pycache__/

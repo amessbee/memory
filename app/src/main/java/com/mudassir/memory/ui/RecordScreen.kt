@@ -1,11 +1,5 @@
 package com.mudassir.memory.ui
 
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -25,10 +19,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
 import androidx.compose.material3.AlertDialog
@@ -42,12 +38,14 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -63,15 +61,18 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.mudassir.memory.audio.SavedRanges
 import com.mudassir.memory.service.RecorderStatus
+import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 @Composable
 fun RecordScreen(
     vm: ClipViewModel,
     status: RecorderStatus.State,
-    level: Float,
     blockMinutes: Int,
     onStart: () -> Unit,
     onStop: () -> Unit,
+    onOpenTrash: () -> Unit,
+    onEdit: (fromMs: Long, toMs: Long) -> Unit,
     contentPadding: PaddingValues,
 ) {
     val context = LocalContext.current
@@ -81,29 +82,44 @@ fun RecordScreen(
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) { vm.refreshLoop() }
     }
     var showSaveDialog by remember { mutableStateOf(false) }
+    val editing = vm.loaded && !vm.timeline.isEmpty
 
-    Column(
+    Box(
         Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(contentPadding)
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+            .padding(contentPadding),
     ) {
-        StatusCard(
-            status = status,
-            level = level,
-            blockMinutes = blockMinutes,
-            formatter = formatter,
-            saving = vm.saving,
-            onStart = onStart,
-            onStop = onStop,
-            onQuickSave = { vm.saveLast(it) },
-        )
-        when {
-            !vm.loaded -> Unit
-            vm.timeline.isEmpty -> HowItWorks(blockMinutes)
-            else -> ClipEditor(vm, formatter, onSave = { showSaveDialog = true })
+        Column(
+            Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp)
+                .padding(bottom = if (editing) SELECTION_BAR_HEIGHT else 0.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            StatusCard(
+                status = status,
+                blockMinutes = blockMinutes,
+                formatter = formatter,
+                saving = vm.saving,
+                onStart = onStart,
+                onStop = onStop,
+                onQuickSave = { vm.saveLast(it) },
+            )
+            when {
+                !vm.loaded -> Unit
+                vm.timeline.isEmpty -> HowItWorks(blockMinutes)
+                else -> ClipEditor(vm, formatter, onOpenTrash = onOpenTrash)
+            }
+        }
+        if (editing) {
+            SelectionBar(
+                vm,
+                formatter,
+                onSave = { showSaveDialog = true },
+                onEdit = { onEdit(vm.selStart, vm.selEnd) },
+                modifier = Modifier.align(Alignment.BottomCenter),
+            )
         }
     }
 
@@ -123,7 +139,6 @@ fun RecordScreen(
 @Composable
 private fun StatusCard(
     status: RecorderStatus.State,
-    level: Float,
     blockMinutes: Int,
     formatter: TimeFormatter,
     saving: Boolean,
@@ -148,7 +163,7 @@ private fun StatusCard(
                     Text(
                         when {
                             status.problem != null -> status.problem
-                            status.running -> "Since ${formatter.time(status.sinceMs, false)} · keeping the last $blockMinutes–${blockMinutes * 2} min"
+                            status.running -> "Since ${formatter.time(status.sinceMs, false)} · older audio moves to the Trash tab"
                             else -> "Start once and leave it running in the background"
                         },
                         style = MaterialTheme.typography.bodySmall,
@@ -170,9 +185,17 @@ private fun StatusCard(
                 }
             }
             if (status.running) {
-                val animatedLevel by animateFloatAsState(level, label = "level")
+                // Sampled a few times a second and not animated: every redraw of this screen also redraws the
+                // waveforms, so a meter animating at 60 fps kept the phone busy the whole time the app was open.
+                var level by remember { mutableFloatStateOf(0f) }
+                LaunchedEffect(Unit) {
+                    while (true) {
+                        level = (RecorderStatus.level.value * 20).roundToInt() / 20f
+                        delay(250)
+                    }
+                }
                 LinearProgressIndicator(
-                    progress = { animatedLevel },
+                    progress = { level },
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 14.dp),
@@ -199,17 +222,19 @@ private fun StatusCard(
 
 @Composable
 private fun RecordingDot(active: Boolean) {
-    val transition = rememberInfiniteTransition(label = "pulse")
-    val pulse by transition.animateFloat(
-        initialValue = 1f,
-        targetValue = 0.35f,
-        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
-        label = "pulse",
-    )
+    // Blinks in steps rather than a smooth pulse, which would redraw the screen 60 times a second.
+    var dim by remember { mutableStateOf(false) }
+    LaunchedEffect(active) {
+        dim = false
+        while (active) {
+            delay(900)
+            dim = !dim
+        }
+    }
     Box(
         Modifier
             .size(14.dp)
-            .alpha(if (active) pulse else 1f)
+            .alpha(if (active && dim) 0.35f else 1f)
             .background(if (active) Color(0xFFE53935) else MaterialTheme.colorScheme.outline, CircleShape),
     )
 }
@@ -220,13 +245,13 @@ private fun HowItWorks(blockMinutes: Int) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("How it works", style = MaterialTheme.typography.titleMedium)
             Text(
-                "Memory records quietly all the time and only keeps the most recent $blockMinutes–${blockMinutes * 2} minutes. " +
-                    "When something worth keeping happens, save it afterwards — from here, from the notification, " +
-                    "or from the “Save moment” Quick Settings tile.",
+                "Memory records quietly all the time. When something worth keeping happens, save it afterwards — " +
+                    "from here, from the notification, or from the “Save moment” Quick Settings tile.",
                 style = MaterialTheme.typography.bodyMedium,
             )
             Text(
-                "Anything you don't save is deleted automatically.",
+                "The last $blockMinutes–${blockMinutes * 2} minutes are always here to clip. Older audio moves to the Trash tab, " +
+                    "where you can still clip from it. Nothing is deleted until you empty the trash.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -235,14 +260,32 @@ private fun HowItWorks(blockMinutes: Int) {
 }
 
 @Composable
-private fun ClipEditor(vm: ClipViewModel, formatter: TimeFormatter, onSave: () -> Unit) {
+private fun ClipEditor(vm: ClipViewModel, formatter: TimeFormatter, onOpenTrash: () -> Unit) {
     val savedRanges by SavedRanges.ranges.collectAsState()
     val timeline = vm.timeline
     val player = vm.player
+    val archive = vm.archiveBlock
 
     ElevatedCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("Find & clip", style = MaterialTheme.typography.titleMedium)
+            if (archive == null) {
+                Text("Find & clip", style = MaterialTheme.typography.titleMedium)
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Older audio from the trash", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "${formatter.relativeDay(archive.first)}, " +
+                                "${formatter.time(archive.first, false)}–${formatter.time(archive.last, false)}",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                    TextButton(onClick = { vm.backToNow() }) {
+                        Text("Back to now")
+                        Icon(Icons.Filled.SkipNext, contentDescription = null)
+                    }
+                }
+            }
             Text(
                 "Tap the waveform to listen. Drag the round handles to choose what to keep.",
                 style = MaterialTheme.typography.bodySmall,
@@ -253,8 +296,10 @@ private fun ClipEditor(vm: ClipViewModel, formatter: TimeFormatter, onSave: () -
                 Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                AssistChip(onClick = { vm.selectLast(60_000) }, label = { Text("Last 1 min") })
-                AssistChip(onClick = { vm.selectLast(5 * 60_000) }, label = { Text("Last 5 min") })
+                if (archive == null) {
+                    AssistChip(onClick = { vm.selectLast(60_000) }, label = { Text("Last 1 min") })
+                    AssistChip(onClick = { vm.selectLast(5 * 60_000) }, label = { Text("Last 5 min") })
+                }
                 vm.blocks().asReversed().forEach { block ->
                     val end = if (block.isCurrent) "now" else formatter.time(block.endMs, false)
                     AssistChip(
@@ -262,17 +307,31 @@ private fun ClipEditor(vm: ClipViewModel, formatter: TimeFormatter, onSave: () -
                         label = { Text("${formatter.time(block.startMs, false)}–$end") },
                     )
                 }
+                if (archive == null) {
+                    vm.recentTrash.forEach { block ->
+                        AssistChip(
+                            onClick = { vm.openTrashBlock(block.startMs, block.endMs) },
+                            label = { Text("${formatter.time(block.startMs, false)}–${formatter.time(block.endMs, false)}") },
+                            leadingIcon = { Icon(Icons.Filled.History, contentDescription = "From the trash", Modifier.size(18.dp)) },
+                        )
+                    }
+                    if (vm.recentTrash.isNotEmpty()) {
+                        AssistChip(onClick = onOpenTrash, label = { Text("Older…") })
+                    }
+                }
             }
 
             OverviewStrip(
-                timeline = timeline,
+                data = timeline,
+                from = timeline.startMs,
+                to = maxOf(timeline.endMs, timeline.startMs + 60_000),
                 viewStart = vm.viewStart,
                 viewEnd = vm.viewEnd,
                 selStart = vm.selStart,
                 selEnd = vm.selEnd,
                 blockMs = vm.blockMs,
                 savedRanges = savedRanges,
-                formatter = formatter,
+                tickLabel = { formatter.tick(it, false) },
                 onSeek = { vm.centerOn(it) },
                 modifier = Modifier
                     .fillMaxWidth()
@@ -280,14 +339,15 @@ private fun ClipEditor(vm: ClipViewModel, formatter: TimeFormatter, onSave: () -
             )
 
             DetailWaveform(
-                timeline = timeline,
+                data = timeline,
                 viewStart = vm.viewStart,
                 viewEnd = vm.viewEnd,
                 selStart = vm.selStart,
                 selEnd = vm.selEnd,
                 playheadMs = player.positionMs,
                 savedRanges = savedRanges,
-                formatter = formatter,
+                tickLabel = formatter::tick,
+                clockTicks = true,
                 onPan = { vm.pan(it) },
                 onZoom = { factor, anchor -> vm.zoom(factor, anchor) },
                 onSelectionStart = { vm.setSelectionStart(it) },
@@ -307,7 +367,7 @@ private fun ClipEditor(vm: ClipViewModel, formatter: TimeFormatter, onSave: () -
                 )
                 IconButton(onClick = { vm.zoomIn() }) { Icon(Icons.Filled.ZoomIn, contentDescription = "Zoom in") }
                 Spacer(Modifier.weight(1f))
-                if (!vm.followLive) {
+                if (!vm.followLive && archive == null) {
                     TextButton(onClick = { vm.jumpToNow() }) {
                         Text("Now")
                         Icon(Icons.Filled.SkipNext, contentDescription = null)
@@ -331,22 +391,59 @@ private fun ClipEditor(vm: ClipViewModel, formatter: TimeFormatter, onSave: () -
                 onPlus = { vm.nudgeEnd(1_000) },
                 onMark = { vm.endAtPlayhead() },
             )
+        }
+    }
+}
 
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                FilledTonalButton(onClick = { vm.togglePlaySelection() }, modifier = Modifier.weight(1f)) {
-                    Icon(if (player.active) Icons.Filled.Stop else Icons.Filled.PlayArrow, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (player.active) "Stop" else "Play ${Fmt.duration(vm.selectionMs)}")
-                }
-                Button(
-                    onClick = onSave,
-                    enabled = !vm.saving && vm.selectionMs >= ClipViewModel.MIN_SELECTION_MS,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Icon(Icons.Filled.ContentCut, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (vm.saving) "Saving…" else "Save clip")
-                }
+private val SELECTION_BAR_HEIGHT = 76.dp
+
+/** Always on screen while there's audio to clip, so Play and Save never scroll out of reach. */
+@Composable
+private fun SelectionBar(
+    vm: ClipViewModel,
+    formatter: TimeFormatter,
+    onSave: () -> Unit,
+    onEdit: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val player = vm.player
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        tonalElevation = 3.dp,
+        shadowElevation = 8.dp,
+    ) {
+        Row(
+            Modifier
+                .height(SELECTION_BAR_HEIGHT)
+                .padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("${Fmt.duration(vm.selectionMs)} selected", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "${formatter.tick(vm.selStart, true)}–${formatter.tick(vm.selEnd, true)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
+            IconButton(onClick = onEdit, enabled = vm.selectionMs >= ClipViewModel.MIN_SELECTION_MS) {
+                Icon(Icons.Filled.Tune, contentDescription = "Edit the selection")
+            }
+            FilledTonalButton(onClick = { vm.togglePlaySelection() }, contentPadding = PaddingValues(horizontal = 14.dp)) {
+                Icon(if (player.active) Icons.Filled.Stop else Icons.Filled.PlayArrow, contentDescription = null)
+                Spacer(Modifier.width(4.dp))
+                Text(if (player.active) "Stop" else "Play")
+            }
+            Button(
+                onClick = onSave,
+                enabled = !vm.saving && vm.selectionMs >= ClipViewModel.MIN_SELECTION_MS,
+                contentPadding = PaddingValues(horizontal = 14.dp),
+            ) {
+                Icon(Icons.Filled.ContentCut, contentDescription = null)
+                Spacer(Modifier.width(4.dp))
+                Text(if (vm.saving) "Saving…" else "Save")
             }
         }
     }

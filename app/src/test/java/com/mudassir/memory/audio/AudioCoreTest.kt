@@ -87,16 +87,20 @@ class AudioCoreTest {
     }
 
     @Test
-    fun cleanupKeepsCurrentAndPreviousBlock() {
+    fun cleanupKeepsCurrentAndPreviousBlockAndTrashesOlder() {
         val store = SegmentStore(dir)
         val block = 30 * 60_000L
         val base = Blocks.start(1_000_000, block) // some block start
-        writeSegment(store, base - 2 * block + 5_000, 3) // two blocks ago -> deleted
+        writeSegment(store, base - 2 * block + 5_000, 3) // two blocks ago -> trash
         writeSegment(store, base - block + 5_000, 3) // previous block -> kept
         writeSegment(store, base + 1_000, 3) // current block -> kept
-        val deleted = store.cleanup(base + 10 * 60_000L, block)
-        assertEquals(1, deleted)
+        val moved = store.cleanup(base + 10 * 60_000L, block)
+        assertEquals(1, moved)
         assertEquals(listOf(base - block + 5_000, base + 1_000), store.list().map { it.startMs })
+        val trashed = store.listTrash().single()
+        assertEquals(base - 2 * block + 5_000, trashed.startMs)
+        assertEquals(3, trashed.frameCount) // level file moved along with the audio
+        assertEquals(3, store.listAll().size)
     }
 
     @Test
@@ -110,6 +114,7 @@ class AudioCoreTest {
         assertEquals(1, store.cleanup(10 * block, block))
         assertTrue(store.list().isEmpty())
         assertFalse(dir.listFiles()!!.any { it.name.endsWith(".lvl") })
+        assertEquals(1, store.listTrash().size)
     }
 
     @Test
@@ -146,7 +151,7 @@ class AudioCoreTest {
     fun timelinePeaksCoverRecordedSpanOnly() {
         val store = SegmentStore(dir)
         writeSegment(store, 10_000L, 431) // ~10 s
-        val tl = Timeline.load(store)
+        val tl = Timeline.load(store.list())
         assertEquals(10_000L, tl.startMs)
         assertTrue(tl.endMs in 19_990L..20_010L)
         val peaks = tl.peaks(0L, 30_000L, 30)
