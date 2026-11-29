@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SkipNext
@@ -72,6 +73,7 @@ fun RecordScreen(
     blockMinutes: Int,
     onStart: () -> Unit,
     onStop: () -> Unit,
+    onOpenTrash: () -> Unit,
     contentPadding: PaddingValues,
 ) {
     val context = LocalContext.current
@@ -103,7 +105,7 @@ fun RecordScreen(
         when {
             !vm.loaded -> Unit
             vm.timeline.isEmpty -> HowItWorks(blockMinutes)
-            else -> ClipEditor(vm, formatter, onSave = { showSaveDialog = true })
+            else -> ClipEditor(vm, formatter, onSave = { showSaveDialog = true }, onOpenTrash = onOpenTrash)
         }
     }
 
@@ -148,7 +150,7 @@ private fun StatusCard(
                     Text(
                         when {
                             status.problem != null -> status.problem
-                            status.running -> "Since ${formatter.time(status.sinceMs, false)} · keeping the last $blockMinutes–${blockMinutes * 2} min"
+                            status.running -> "Since ${formatter.time(status.sinceMs, false)} · older audio moves to the Trash tab"
                             else -> "Start once and leave it running in the background"
                         },
                         style = MaterialTheme.typography.bodySmall,
@@ -220,13 +222,13 @@ private fun HowItWorks(blockMinutes: Int) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("How it works", style = MaterialTheme.typography.titleMedium)
             Text(
-                "Memory records quietly all the time and only keeps the most recent $blockMinutes–${blockMinutes * 2} minutes. " +
-                    "When something worth keeping happens, save it afterwards — from here, from the notification, " +
-                    "or from the “Save moment” Quick Settings tile.",
+                "Memory records quietly all the time. When something worth keeping happens, save it afterwards — " +
+                    "from here, from the notification, or from the “Save moment” Quick Settings tile.",
                 style = MaterialTheme.typography.bodyMedium,
             )
             Text(
-                "Anything you don't save is deleted automatically.",
+                "The last $blockMinutes–${blockMinutes * 2} minutes are always here to clip. Older audio moves to the Trash tab, " +
+                    "where you can still clip from it. Nothing is deleted until you empty the trash.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -235,14 +237,32 @@ private fun HowItWorks(blockMinutes: Int) {
 }
 
 @Composable
-private fun ClipEditor(vm: ClipViewModel, formatter: TimeFormatter, onSave: () -> Unit) {
+private fun ClipEditor(vm: ClipViewModel, formatter: TimeFormatter, onSave: () -> Unit, onOpenTrash: () -> Unit) {
     val savedRanges by SavedRanges.ranges.collectAsState()
     val timeline = vm.timeline
     val player = vm.player
+    val archive = vm.archiveBlock
 
     ElevatedCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("Find & clip", style = MaterialTheme.typography.titleMedium)
+            if (archive == null) {
+                Text("Find & clip", style = MaterialTheme.typography.titleMedium)
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Older audio from the trash", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "${formatter.relativeDay(archive.first)}, " +
+                                "${formatter.time(archive.first, false)}–${formatter.time(archive.last, false)}",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                    TextButton(onClick = { vm.backToNow() }) {
+                        Text("Back to now")
+                        Icon(Icons.Filled.SkipNext, contentDescription = null)
+                    }
+                }
+            }
             Text(
                 "Tap the waveform to listen. Drag the round handles to choose what to keep.",
                 style = MaterialTheme.typography.bodySmall,
@@ -253,14 +273,28 @@ private fun ClipEditor(vm: ClipViewModel, formatter: TimeFormatter, onSave: () -
                 Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                AssistChip(onClick = { vm.selectLast(60_000) }, label = { Text("Last 1 min") })
-                AssistChip(onClick = { vm.selectLast(5 * 60_000) }, label = { Text("Last 5 min") })
+                if (archive == null) {
+                    AssistChip(onClick = { vm.selectLast(60_000) }, label = { Text("Last 1 min") })
+                    AssistChip(onClick = { vm.selectLast(5 * 60_000) }, label = { Text("Last 5 min") })
+                }
                 vm.blocks().asReversed().forEach { block ->
                     val end = if (block.isCurrent) "now" else formatter.time(block.endMs, false)
                     AssistChip(
                         onClick = { vm.selectRange(block.startMs, block.endMs) },
                         label = { Text("${formatter.time(block.startMs, false)}–$end") },
                     )
+                }
+                if (archive == null) {
+                    vm.recentTrash.forEach { block ->
+                        AssistChip(
+                            onClick = { vm.openTrashBlock(block.startMs, block.endMs) },
+                            label = { Text("${formatter.time(block.startMs, false)}–${formatter.time(block.endMs, false)}") },
+                            leadingIcon = { Icon(Icons.Filled.History, contentDescription = "From the trash", Modifier.size(18.dp)) },
+                        )
+                    }
+                    if (vm.recentTrash.isNotEmpty()) {
+                        AssistChip(onClick = onOpenTrash, label = { Text("Older…") })
+                    }
                 }
             }
 
@@ -307,7 +341,7 @@ private fun ClipEditor(vm: ClipViewModel, formatter: TimeFormatter, onSave: () -
                 )
                 IconButton(onClick = { vm.zoomIn() }) { Icon(Icons.Filled.ZoomIn, contentDescription = "Zoom in") }
                 Spacer(Modifier.weight(1f))
-                if (!vm.followLive) {
+                if (!vm.followLive && archive == null) {
                     TextButton(onClick = { vm.jumpToNow() }) {
                         Text("Now")
                         Icon(Icons.Filled.SkipNext, contentDescription = null)

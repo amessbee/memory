@@ -1,1 +1,2 @@
-# No reflection-based libraries are used; the defaults are enough.
+# sherpa-onnx's native code creates and reads these classes through JNI by name.
+-keep class com.k2fsa.sherpa.onnx.** { *; }

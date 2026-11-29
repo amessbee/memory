@@ -6,6 +6,7 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Process
 import android.util.Log
+import java.io.File
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -25,7 +26,25 @@ class RecorderEngine(
         fun onMicAvailable(available: Boolean)
         fun onLevel(level: Float)
         fun onFatalError(message: String)
+
+        /** A new block started or old blocks moved to the trash. Called on the recording thread. */
+        fun onStorageChanged()
     }
+
+    /**
+     * Receives a copy of the audio as it is recorded (used for speaker recognition). Called on the
+     * recording thread, so implementations must return immediately.
+     */
+    interface PcmTap {
+        /** Audio from global frame [firstFrame] on belongs to the segment whose labels go in [labelFile]. */
+        fun onSegment(labelFile: File, firstFrame: Long)
+
+        /** [n] samples, the first of which is sample number [firstSample] since recording started. */
+        fun onPcm(pcm: ShortArray, n: Int, firstSample: Long)
+    }
+
+    /** Attach or detach at any time. Frame i of every segment is global frame (firstFrame + i). */
+    @Volatile var tap: PcmTap? = null
 
     @Volatile private var running = false
     @Volatile private var record: AudioRecord? = null
@@ -61,6 +80,11 @@ class RecorderEngine(
         var lastMeter = 0L
         var lastCleanup = 0L
         var micAvailable: Boolean? = null
+        // Level frames are counted from the start of recording, so a segment's frame 0 is
+        // global frame (samples recorded before it) / SAMPLES_PER_FRAME.
+        var totalSamples = 0L
+        var segmentFirstFrame = 0L
+        var lastTap: PcmTap? = null
         try {
             while (running) {
                 val rec = record ?: openRecord(sampleRate).also { record = it }
@@ -86,19 +110,31 @@ class RecorderEngine(
                 }
 
                 val now = System.currentTimeMillis()
+                // The samples just read started roughly one buffer ago.
+                val chunkStart = now - n * 1000L / sampleRate
                 val block = blockMs()
                 val current = writer
-                val out = if (current == null || Blocks.index(now, block) != Blocks.index(current.startMs, block)) {
+                // Decide by chunkStart, not now: a new file starting at chunkStart must land in the new block,
+                // or the next read would see a block change again and open yet another file.
+                val out = if (current == null || Blocks.index(chunkStart, block) != Blocks.index(current.startMs, block)) {
                     current?.close()
-                    // The samples just read started roughly one buffer ago.
-                    SegmentWriter.open(store, now - n * 1000L / sampleRate, sampleRate).also {
+                    SegmentWriter.open(store, chunkStart, sampleRate).also {
                         writer = it
+                        segmentFirstFrame = totalSamples / AudioConfig.SAMPLES_PER_FRAME
+                        lastTap = null // tell the tap about the new segment below
                         store.cleanup(now, block)
                         lastCleanup = now
+                        listener.onStorageChanged()
                     }
                 } else {
                     current
                 }
+                val activeTap = tap
+                if (activeTap !== lastTap) {
+                    activeTap?.onSegment(out.speakerFile, segmentFirstFrame)
+                    lastTap = activeTap
+                }
+                activeTap?.onPcm(pcm, n, totalSamples)
 
                 for (i in 0 until n) {
                     val amplitude = abs(pcm[i].toInt())
@@ -111,6 +147,7 @@ class RecorderEngine(
                     }
                 }
                 encoder.encode(pcm, n) { frame, length -> out.writeFrame(frame, length) }
+                totalSamples += n
 
                 if (now - lastFlush >= FLUSH_INTERVAL_MS) {
                     out.flush()
@@ -122,7 +159,7 @@ class RecorderEngine(
                     lastMeter = now
                 }
                 if (now - lastCleanup >= CLEANUP_INTERVAL_MS) {
-                    store.cleanup(now, block)
+                    if (store.cleanup(now, block) > 0) listener.onStorageChanged()
                     lastCleanup = now
                 }
             }

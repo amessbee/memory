@@ -1,6 +1,8 @@
 package com.mudassir.memory.data
 
 import android.content.Context
+import com.mudassir.memory.ml.SpeakerLabels
+import com.mudassir.memory.ml.SpeakerTagger
 
 class Prefs(context: Context) {
     private val sp = context.getSharedPreferences("memory_prefs", Context.MODE_PRIVATE)
@@ -20,9 +22,42 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_STATUS_ICON, true)
         set(value) = sp.edit().putBoolean(KEY_STATUS_ICON, value).apply()
 
+    /** Remind the user to empty the trash once it is bigger than this. */
+    var trashLimitMb: Int
+        get() = sp.getInt(KEY_TRASH_LIMIT_MB, 1024)
+        set(value) = sp.edit().putInt(KEY_TRASH_LIMIT_MB, value).apply()
+
+    val trashLimitBytes: Long get() = trashLimitMb * (1L shl 20)
+
+    /** Colour the waveform by who is speaking (on-device speech models). */
+    var speakerColors: Boolean
+        get() = sp.getBoolean(KEY_SPEAKER_COLORS, true)
+        set(value) = sp.edit().putBoolean(KEY_SPEAKER_COLORS, value).apply()
+
+    /** At most this many speaker colours at a time (2–12). */
+    var maxColors: Int
+        get() = sp.getInt(KEY_MAX_COLORS, SpeakerLabels.MAX_COLORS)
+        set(value) = sp.edit().putInt(KEY_MAX_COLORS, value.coerceIn(2, SpeakerLabels.MAX_COLORS)).apply()
+
+    /** How closely two stretches of speech must match to count as the same person (0.35–0.55). */
+    var voiceMatchThreshold: Float
+        get() = sp.getFloat(KEY_VOICE_THRESHOLD, SpeakerTagger.DEFAULT_THRESHOLD)
+        set(value) = sp.edit().putFloat(KEY_VOICE_THRESHOLD, value).apply()
+
+    val speakerSettings: SpeakerTagger.Settings get() = SpeakerTagger.Settings(maxColors, voiceMatchThreshold)
+
+    var lastTrashReminderMs: Long
+        get() = sp.getLong(KEY_LAST_TRASH_REMINDER, 0L)
+        set(value) = sp.edit().putLong(KEY_LAST_TRASH_REMINDER, value).apply()
+
     private companion object {
         const val KEY_WANT_RECORDING = "want_recording"
         const val KEY_BLOCK_MINUTES = "block_minutes"
         const val KEY_STATUS_ICON = "status_icon"
+        const val KEY_TRASH_LIMIT_MB = "trash_limit_mb"
+        const val KEY_LAST_TRASH_REMINDER = "last_trash_reminder"
+        const val KEY_SPEAKER_COLORS = "speaker_colors"
+        const val KEY_MAX_COLORS = "max_colors"
+        const val KEY_VOICE_THRESHOLD = "voice_threshold"
     }
 }

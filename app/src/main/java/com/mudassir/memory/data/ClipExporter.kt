@@ -21,13 +21,13 @@ import java.util.Locale
 
 class NothingRecordedException : Exception("Nothing was recorded in that time range")
 
-/** Cuts time ranges out of the rolling buffer without re-encoding (frame-accurate, ~23 ms). */
+/** Cuts time ranges out of the buffer or trash without re-encoding (frame-accurate, ~23 ms). */
 class ClipExporter(private val context: Context, private val store: SegmentStore) {
 
     /** Raw ADTS copy, used for quick preview playback. */
     fun writeAdts(fromMs: Long, toMs: Long, out: File): FrameExtractor.Result = RetentionHold.hold {
         out.outputStream().buffered().use { stream ->
-            FrameExtractor.extract(store.list(), fromMs, toMs) { frame, length, _ ->
+            FrameExtractor.extract(store.listAll(), fromMs, toMs) { frame, length, _ ->
                 stream.write(frame, 0, length)
             }
         }
@@ -35,7 +35,7 @@ class ClipExporter(private val context: Context, private val store: SegmentStore
 
     /** Wraps the frames in an MP4 container (.m4a), which every phone, chat app and computer plays. */
     fun writeM4a(fromMs: Long, toMs: Long, out: File): FrameExtractor.Result = RetentionHold.hold {
-        val segments = store.list()
+        val segments = store.listAll()
         val sampleRate = segments.firstOrNull { it.endMs > fromMs && it.startMs < toMs }?.sampleRate
             ?: throw NothingRecordedException()
         val channels = AudioConfig.CHANNELS

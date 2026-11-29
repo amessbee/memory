@@ -3,8 +3,10 @@ package com.mudassir.memory.ui
 import android.content.Context
 import android.text.format.DateFormat
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /** Wall-clock formatting that follows the phone's 12/24-hour setting. */
 class TimeFormatter(context: Context) {
@@ -18,6 +20,31 @@ class TimeFormatter(context: Context) {
     fun time(ms: Long, seconds: Boolean = true): String = (if (seconds) full else short).format(Date(ms))
     fun tick(ms: Long, seconds: Boolean): String = (if (seconds) tickSeconds else tick).format(Date(ms))
     fun dayAndTime(ms: Long): String = day.format(Date(ms)) + ", " + short.format(Date(ms))
+
+    /** "Today", "Yesterday" or "Wed 26 Nov". */
+    fun relativeDay(ms: Long): String {
+        val cal = Calendar.getInstance()
+        val today = startOfDay(cal, System.currentTimeMillis())
+        cal.timeInMillis = today
+        cal.add(Calendar.DAY_OF_YEAR, -1)
+        val yesterday = cal.timeInMillis
+        return when (startOfDay(cal, ms)) {
+            today -> "Today"
+            yesterday -> "Yesterday"
+            else -> day.format(Date(ms))
+        }
+    }
+
+    companion object {
+        fun startOfDay(cal: Calendar, ms: Long): Long {
+            cal.timeInMillis = ms
+            cal.set(Calendar.HOUR_OF_DAY, 0)
+            cal.set(Calendar.MINUTE, 0)
+            cal.set(Calendar.SECOND, 0)
+            cal.set(Calendar.MILLISECOND, 0)
+            return cal.timeInMillis
+        }
+    }
 }
 
 object Fmt {
@@ -39,6 +66,12 @@ object Fmt {
         ms >= 3_600_000 -> "${(ms + 1_800_000) / 3_600_000} h"
         ms >= 60_000 -> "${(ms + 30_000) / 60_000} min"
         else -> "${(ms + 500) / 1000} s"
+    }
+
+    /** "40 min", "5 h", "26 h". */
+    fun hours(hours: Double): String = when {
+        hours < 1 -> "${(hours * 60).roundToInt().coerceAtLeast(1)} min"
+        else -> "${hours.roundToInt()} h"
     }
 
     fun bytes(bytes: Long): String = when {

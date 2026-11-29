@@ -20,11 +20,14 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.isSpecified
-import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -35,6 +38,62 @@ import com.mudassir.memory.audio.Timeline
 import java.util.TimeZone
 import kotlin.math.abs
 import kotlin.math.max
+
+/**
+ * Draws the waveform as smooth mirrored curves, one per run of the same [labels] value (a speaker,
+ * background, ...), so each voice reads as its own coloured shape. Buckets with peak < 0 (nothing
+ * recorded) are left empty.
+ */
+private fun DrawScope.drawVoiceCurves(
+    peaks: FloatArray,
+    labels: ByteArray,
+    top: Float,
+    height: Float,
+    isSelected: (x: Float) -> Boolean,
+    colorFor: (label: Int, selected: Boolean) -> Color,
+) {
+    val n = peaks.size
+    if (n == 0) return
+    val bucket = size.width / n
+    val mid = top + height / 2
+    val maxHalf = (height - 6f) / 2
+    fun half(i: Int) = max(1f, peaks[i] * maxHalf)
+    fun centre(i: Int) = (i + 0.5f) * bucket
+    fun label(i: Int) = if (i < labels.size) labels[i].toInt() and 0xFF else 0
+
+    var i = 0
+    while (i < n) {
+        if (peaks[i] < 0f) {
+            i++
+            continue
+        }
+        val runLabel = label(i)
+        val selected = isSelected(centre(i))
+        var j = i
+        while (j + 1 < n && peaks[j + 1] >= 0f && label(j + 1) == runLabel && isSelected(centre(j + 1)) == selected) j++
+
+        val x0 = i * bucket
+        val x1 = (j + 1) * bucket
+        val path = Path()
+        // Top edge, left to right: quadratic curves through the bucket centres.
+        path.moveTo(x0, mid - half(i))
+        for (k in i..j) {
+            val endX = if (k < j) (centre(k) + centre(k + 1)) / 2 else x1
+            val endY = if (k < j) mid - (half(k) + half(k + 1)) / 2 else mid - half(k)
+            path.quadraticTo(centre(k), mid - half(k), endX, endY)
+        }
+        // Bottom edge, right to left: the mirror image.
+        path.lineTo(x1, mid + half(j))
+        for (k in j downTo i) {
+            val endX = if (k > i) (centre(k) + centre(k - 1)) / 2 else x0
+            val endY = if (k > i) mid + (half(k) + half(k - 1)) / 2 else mid + half(k)
+            path.quadraticTo(centre(k), mid + half(k), endX, endY)
+        }
+        path.close()
+        drawPath(path, colorFor(runLabel, selected))
+        i = j + 1
+    }
+}
 
 private val TICK_STEPS = longArrayOf(
     1_000, 2_000, 5_000, 10_000, 15_000, 30_000,
@@ -49,6 +108,29 @@ private fun firstTick(fromMs: Long, step: Long): Long {
     val offset = TimeZone.getDefault().getOffset(fromMs).toLong()
     val aligned = Math.floorDiv(fromMs + offset, step) * step - offset
     return if (aligned < fromMs) aligned + step else aligned
+}
+
+private const val LABEL_GAP_PX = 3f
+
+/**
+ * Left edge for a tick label [textWidth] wide: just right of the tick at [x], or just left of it
+ * when it would run past [canvasWidth]. Null when it fits on neither side.
+ */
+internal fun tickLabelLeft(x: Float, textWidth: Float, canvasWidth: Float): Float? = when {
+    x + LABEL_GAP_PX + textWidth <= canvasWidth -> x + LABEL_GAP_PX
+    x - LABEL_GAP_PX - textWidth >= 0f -> x - LABEL_GAP_PX - textWidth
+    else -> null
+}
+
+/**
+ * Draws a label next to the tick at [x]. The text is measured first because
+ * `drawText(measurer, text, topLeft)` sizes it to the room right of `topLeft` and throws when that
+ * room is negative, which crashed the app whenever a tick was in the last few pixels.
+ */
+private fun DrawScope.drawTickLabel(measurer: TextMeasurer, text: String, x: Float, style: TextStyle) {
+    val layout = measurer.measure(text, style)
+    val left = tickLabelLeft(x, layout.size.width.toFloat(), size.width) ?: return
+    drawText(layout, topLeft = Offset(left, 0f))
 }
 
 private enum class Drag { Undecided, Start, End, Pan, Zoom }
@@ -78,9 +160,10 @@ fun DetailWaveform(
     val textMeasurer = rememberTextMeasurer()
     val density = LocalDensity.current
     var widthPx by remember { mutableIntStateOf(0) }
-    val barPx = with(density) { 3.dp.toPx() }
-    val buckets = if (widthPx > 0) (widthPx / barPx).toInt().coerceAtLeast(1) else 0
+    val bucketPx = with(density) { 2.dp.toPx() }
+    val buckets = if (widthPx > 0) (widthPx / bucketPx).toInt().coerceAtLeast(1) else 0
     val peaks = remember(timeline, viewStart, viewEnd, buckets) { timeline.peaks(viewStart, viewEnd, buckets) }
+    val labels = remember(timeline, viewStart, viewEnd, buckets) { timeline.labels(viewStart, viewEnd, buckets) }
     val labelStyle = TextStyle(color = colors.onSurfaceVariant, fontSize = 10.sp)
 
     val view by rememberUpdatedState(viewStart to viewEnd)
@@ -176,7 +259,6 @@ fun DetailWaveform(
         val waveTop = labelHeight
         val waveBottom = h - knobRadius * 2 - 2.dp.toPx()
         val waveHeight = waveBottom - waveTop
-        val mid = waveTop + waveHeight / 2
         val span = (viewEnd - viewStart).coerceAtLeast(1L).toFloat()
         fun x(t: Long): Float = (t - viewStart) / span * w
 
@@ -192,27 +274,18 @@ fun DetailWaveform(
         while (t < viewEnd) {
             val tx = x(t)
             drawLine(colors.outlineVariant, Offset(tx, waveTop), Offset(tx, waveBottom), strokeWidth = 1f)
-            drawText(textMeasurer, formatter.tick(t, showSeconds), topLeft = Offset(tx + 3f, 0f), style = labelStyle)
+            drawTickLabel(textMeasurer, formatter.tick(t, showSeconds), tx, labelStyle)
             t += step
         }
 
-        if (peaks.isNotEmpty()) {
-            val barWidth = w / peaks.size
-            val inactive = colors.onSurfaceVariant.copy(alpha = 0.55f)
-            for (i in peaks.indices) {
-                val v = peaks[i]
-                if (v < 0f) continue
-                val cx = (i + 0.5f) * barWidth
-                val barHeight = max(2f, v * (waveHeight - 6f))
-                drawLine(
-                    color = if (cx in sx..ex) colors.primary else inactive,
-                    start = Offset(cx, mid - barHeight / 2),
-                    end = Offset(cx, mid + barHeight / 2),
-                    strokeWidth = barWidth * 0.6f,
-                    cap = StrokeCap.Round,
-                )
-            }
-        }
+        drawVoiceCurves(
+            peaks = peaks,
+            labels = labels,
+            top = waveTop,
+            height = waveHeight,
+            isSelected = { it in sx..ex },
+            colorFor = { label, selected -> SpeakerPalette.colorFor(label, selected, colors) },
+        )
 
         val markerHeight = 4.dp.toPx()
         for (range in savedRanges) {
@@ -256,6 +329,7 @@ fun OverviewStrip(
     val to = max(timeline.endMs, timeline.startMs + 60_000)
     val buckets = if (widthPx > 0) (widthPx / with(density) { 2.dp.toPx() }).toInt().coerceAtLeast(1) else 0
     val peaks = remember(timeline, buckets) { timeline.peaks(from, to, buckets) }
+    val labels = remember(timeline, buckets) { timeline.labels(from, to, buckets) }
     val labelStyle = TextStyle(color = colors.onSurfaceVariant, fontSize = 10.sp)
 
     val range by rememberUpdatedState(from to to)
@@ -293,8 +367,9 @@ fun OverviewStrip(
                 if (v < 0f) continue
                 val cx = (i + 0.5f) * barWidth
                 val barHeight = max(1.5f, v * (barsHeight - 4f))
+                val label = labels.getOrElse(i) { 0 }.toInt() and 0xFF
                 drawLine(
-                    colors.onSurfaceVariant.copy(alpha = 0.6f),
+                    if (label == 0) colors.onSurfaceVariant.copy(alpha = 0.6f) else SpeakerPalette.colorFor(label, false, colors),
                     Offset(cx, mid - barHeight / 2),
                     Offset(cx, mid + barHeight / 2),
                     strokeWidth = barWidth * 0.7f,
@@ -303,13 +378,13 @@ fun OverviewStrip(
         }
 
         // Start label, then one label per block boundary.
-        drawText(textMeasurer, formatter.tick(from, false), topLeft = Offset(2f, 0f), style = labelStyle)
+        drawTickLabel(textMeasurer, formatter.tick(from, false), 0f, labelStyle)
         var boundary = Blocks.start(Blocks.index(from, blockMs) + 1, blockMs)
         while (boundary < to) {
             val bx = x(boundary)
             drawLine(colors.outline, Offset(bx, top), Offset(bx, h), strokeWidth = 1.5f)
             if (bx > 40.dp.toPx()) {
-                drawText(textMeasurer, formatter.tick(boundary, false), topLeft = Offset(bx + 3f, 0f), style = labelStyle)
+                drawTickLabel(textMeasurer, formatter.tick(boundary, false), bx, labelStyle)
             }
             boundary += blockMs
         }

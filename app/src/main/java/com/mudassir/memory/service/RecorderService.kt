@@ -21,12 +21,16 @@ import com.mudassir.memory.audio.RecorderEngine
 import com.mudassir.memory.data.ClipNames
 import com.mudassir.memory.data.NothingRecordedException
 import com.mudassir.memory.memoryApp
+import com.mudassir.memory.ml.SpeakerTagger
+import java.io.File
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /** Foreground service that keeps the microphone recording into the rolling buffer. */
 class RecorderService : Service() {
     private var engine: RecorderEngine? = null
+    private var tagger: SpeakerTagger? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -39,6 +43,10 @@ class RecorderService : Service() {
 
         override fun onLevel(level: Float) {
             RecorderStatus.level.value = level
+        }
+
+        override fun onStorageChanged() {
+            checkStorage()
         }
 
         override fun onFatalError(message: String) {
@@ -63,7 +71,12 @@ class RecorderService : Service() {
                 return if (engine != null) START_STICKY else START_NOT_STICKY
             }
             ACTION_UPDATE_NOTIFICATION -> {
-                if (engine != null) enterForeground() else stopSelf()
+                if (engine != null) {
+                    enterForeground()
+                    syncSpeakerTagger()
+                } else {
+                    stopSelf()
+                }
             }
             else -> {
                 // ACTION_START, or a null intent when Android restarts us after killing the process.
@@ -93,6 +106,31 @@ class RecorderService : Service() {
         RecorderStatus.state.value = RecorderStatus.State(running = true, sinceMs = System.currentTimeMillis())
         val prefs = memoryApp.prefs
         engine = RecorderEngine(memoryApp.store, { prefs.blockMs }, engineListener).also { it.start() }
+        syncSpeakerTagger()
+        checkStorage()
+    }
+
+    /** Starts or stops speaker colouring to match Settings. */
+    private fun syncSpeakerTagger() {
+        val prefs = memoryApp.prefs
+        val running = engine
+        if (running != null && prefs.speakerColors && tagger == null) {
+            tagger = SpeakerTagger(assets, File(noBackupFilesDir, "voices.bin")) { prefs.speakerSettings }.also {
+                it.start()
+                running.tap = it
+            }
+        } else if ((running == null || !prefs.speakerColors) && tagger != null) {
+            running?.tap = null
+            tagger?.stop()
+            tagger = null
+        }
+    }
+
+    private fun checkStorage() {
+        val app = memoryApp
+        app.scope.launch(Dispatchers.IO) {
+            runCatching { StorageWatch.check(app) }.onFailure { Log.w(TAG, "Storage check failed", it) }
+        }
     }
 
     /** Returns false when Android refuses (e.g. microphone service started from the background on 14+). */
@@ -115,6 +153,7 @@ class RecorderService : Service() {
     private fun stopRecording() {
         engine?.requestStop()
         engine = null
+        syncSpeakerTagger()
         releaseWakeLock()
         RecorderStatus.state.value = RecorderStatus.State()
         RecorderStatus.level.value = 0f
@@ -160,6 +199,7 @@ class RecorderService : Service() {
     override fun onDestroy() {
         engine?.requestStop()
         engine = null
+        syncSpeakerTagger()
         releaseWakeLock()
         RecorderStatus.state.value = RecorderStatus.State()
         RecorderStatus.level.value = 0f

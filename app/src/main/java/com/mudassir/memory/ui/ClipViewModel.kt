@@ -6,8 +6,10 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
 import com.mudassir.memory.audio.Blocks
 import com.mudassir.memory.audio.Timeline
+import com.mudassir.memory.audio.TrashBlock
 import com.mudassir.memory.data.ClipNames
 import com.mudassir.memory.data.NothingRecordedException
 import com.mudassir.memory.memoryApp
@@ -23,8 +25,9 @@ import kotlin.math.min
 data class BlockRange(val startMs: Long, val endMs: Long, val isCurrent: Boolean)
 
 /**
- * State of the clip editor: what's in the buffer, which part of it is on screen (the "view"),
- * and which part is selected for saving. All times are wall-clock milliseconds.
+ * State of the clip editor: what's loaded (the live buffer, or one block from the trash with its
+ * neighbours), which part of it is on screen (the "view"), and which part is selected for saving.
+ * All times are wall-clock milliseconds.
  */
 class ClipViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application.memoryApp
@@ -48,6 +51,19 @@ class ClipViewModel(application: Application) : AndroidViewModel(application) {
     var loaded by mutableStateOf(false)
         private set
 
+    /** The trashed block being looked at, or null while showing the live buffer. */
+    var archiveBlock by mutableStateOf<LongRange?>(null)
+        private set
+
+    /** Most recently trashed blocks, newest first, offered as shortcuts below the live buffer. */
+    var recentTrash by mutableStateOf<List<TrashBlock>>(emptyList())
+        private set
+
+    /** What [refresh] loads while [archiveBlock] is set: the block plus one block either side. */
+    private var archiveWindow: LongRange? = null
+    private var pendingSelection: LongRange? = null
+    private var trashStamp = -1L
+
     val player = PreviewPlayer(application, app.exporter, app.scope)
 
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
@@ -70,10 +86,44 @@ class ClipViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun refresh() {
-        val tl = withContext(Dispatchers.IO) { Timeline.load(app.store) }
+        val window = archiveWindow
+        val store = app.store
+        val block = blockMs
+        val stamp = withContext(Dispatchers.IO) { store.trashDir.lastModified() }
+        // Trashed audio never changes, so only reload it if the trash itself changed (emptied).
+        if (window != null && loaded && stamp == trashStamp) return
+        val trashChanged = stamp != trashStamp
+        val (tl, trash) = withContext(Dispatchers.IO) {
+            val segments = if (window == null) {
+                store.list()
+            } else {
+                store.listAll().filter { it.endMs > window.first && it.startMs <= window.last }
+            }
+            val trash = if (window == null && trashChanged) {
+                TrashBlock.group(store.listTrash(), block).takeLast(RECENT_TRASH).asReversed()
+            } else {
+                null
+            }
+            Timeline.load(segments) to trash
+        }
+        if (window != archiveWindow) return // switched between live and trash while loading
+        trashStamp = stamp
+        trash?.let { recentTrash = it }
         timeline = tl
         loaded = true
-        if (tl.isEmpty) return
+        if (tl.isEmpty) {
+            if (window != null) {
+                backToNow()
+                _messages.emit("That audio was deleted when the trash was emptied")
+            }
+            return
+        }
+        pendingSelection?.let { selection ->
+            pendingSelection = null
+            initialized = true
+            selectRange(selection.first, selection.last)
+            return
+        }
         if (!initialized) {
             initialized = true
             selEnd = tl.endMs
@@ -104,7 +154,7 @@ class ClipViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun updateFollow() {
-        followLive = viewEnd >= timeline.endMs - FOLLOW_TOLERANCE_MS
+        followLive = archiveWindow == null && viewEnd >= timeline.endMs - FOLLOW_TOLERANCE_MS
     }
 
     fun pan(deltaMs: Long) {
@@ -138,8 +188,41 @@ class ClipViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun jumpToNow() {
+        if (archiveWindow != null) return backToNow()
         setView(timeline.endMs - wantedWidth, timeline.endMs, remember = false)
         followLive = true
+    }
+
+    // --- Trash ---------------------------------------------------------------------------------
+
+    /** Shows a block from the trash, with the whole block selected. */
+    fun openTrashBlock(startMs: Long, endMs: Long) {
+        player.stop()
+        val block = blockMs
+        archiveBlock = startMs..endMs
+        // The block itself plus one whole block either side, for moments that cross a boundary.
+        val blockStart = Blocks.startOf(startMs, block)
+        archiveWindow = (blockStart - block) until (blockStart + 2 * block)
+        pendingSelection = startMs..endMs
+        reload(followLive = false)
+    }
+
+    /** Back to the live buffer. */
+    fun backToNow() {
+        player.stop()
+        archiveBlock = null
+        archiveWindow = null
+        pendingSelection = null
+        initialized = false
+        reload(followLive = true)
+    }
+
+    private fun reload(followLive: Boolean) {
+        this.followLive = followLive
+        timeline = Timeline.EMPTY
+        loaded = false
+        trashStamp = -1L
+        viewModelScope.launch { refresh() }
     }
 
     // --- Selection (what will be saved) ------------------------------------------------------
@@ -251,5 +334,6 @@ class ClipViewModel(application: Application) : AndroidViewModel(application) {
         const val MIN_SELECTION_MS = 500L
         const val TAP_PLAY_MS = 5 * 60_000L
         const val FOLLOW_TOLERANCE_MS = 1_000L
+        const val RECENT_TRASH = 2
     }
 }

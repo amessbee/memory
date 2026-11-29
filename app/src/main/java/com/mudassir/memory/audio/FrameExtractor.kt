@@ -5,7 +5,7 @@ import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToLong
 
-/** Pulls the AAC frames covering a wall-clock time range out of the rolling buffer. */
+/** Pulls the AAC frames covering a wall-clock time range out of the buffer and trash. */
 object FrameExtractor {
     class Result(val frames: Int, val sampleRate: Int, val firstFrameMs: Long) {
         val durationMs: Long

@@ -11,14 +11,18 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.annotation.RequiresApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -28,11 +32,14 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -45,7 +52,11 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.mudassir.memory.R
 import com.mudassir.memory.data.SavedClips
+import com.mudassir.memory.data.TrashPolicy
 import com.mudassir.memory.memoryApp
+import com.mudassir.memory.ml.SpeakerLabels
+import com.mudassir.memory.ml.SpeakerStatus
+import kotlin.math.roundToInt
 import com.mudassir.memory.service.RecorderService
 import com.mudassir.memory.service.SaveMomentTileService
 import kotlinx.coroutines.Dispatchers
@@ -61,6 +72,13 @@ fun SettingsScreen(contentPadding: PaddingValues, onMessage: (String) -> Unit) {
     var showIcon by remember { mutableStateOf(app.prefs.showStatusIcon) }
     var unrestricted by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
     var bufferBytes by remember { mutableLongStateOf(0L) }
+    var trashBytes by remember { mutableLongStateOf(0L) }
+    var freeBytes by remember { mutableLongStateOf(0L) }
+    var trashLimitMb by remember { mutableIntStateOf(app.prefs.trashLimitMb) }
+    var speakerColors by remember { mutableStateOf(app.prefs.speakerColors) }
+    var maxColors by remember { mutableIntStateOf(app.prefs.maxColors) }
+    var voiceThreshold by remember { mutableFloatStateOf(app.prefs.voiceMatchThreshold) }
+    val speakerStatus by SpeakerStatus.state.collectAsState()
 
     LifecycleResumeEffect(Unit) {
         unrestricted = isIgnoringBatteryOptimizations(context)
@@ -68,7 +86,11 @@ fun SettingsScreen(contentPadding: PaddingValues, onMessage: (String) -> Unit) {
     }
     LaunchedEffect(Unit) {
         while (true) {
-            bufferBytes = withContext(Dispatchers.IO) { app.store.totalBytes() }
+            withContext(Dispatchers.IO) {
+                bufferBytes = app.store.bufferBytes()
+                trashBytes = app.store.trashBytes()
+                freeBytes = app.store.freeBytes()
+            }
             delay(5_000)
         }
     }
@@ -83,9 +105,9 @@ fun SettingsScreen(contentPadding: PaddingValues, onMessage: (String) -> Unit) {
     ) {
         Section("How much to keep")
         Text(
-            "Audio is kept in clock-aligned blocks. Memory keeps the block being recorded plus the one before it, " +
-                "so you can always go back at least $blockMinutes and at most ${blockMinutes * 2} minutes. " +
-                "Older audio is deleted automatically (never while the app is open on screen).",
+            "Audio is kept in clock-aligned blocks. The block being recorded and the one before it are on the Record tab, " +
+                "so you can always go back at least $blockMinutes and at most ${blockMinutes * 2} minutes there. " +
+                "Older blocks move to the Trash tab, where you can still clip from them until you empty the trash.",
             style = MaterialTheme.typography.bodyMedium,
         )
         val options = listOf(15, 30, 60)
@@ -103,10 +125,114 @@ fun SettingsScreen(contentPadding: PaddingValues, onMessage: (String) -> Unit) {
             }
         }
         Text(
-            "Temporary audio on this phone right now: ${Fmt.bytes(bufferBytes)}",
+            "Recent audio: ${Fmt.bytes(bufferBytes)} · Trash: ${Fmt.bytes(trashBytes)} · Free on phone: ${Fmt.bytes(freeBytes)}",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+
+        HorizontalDivider()
+        Section("Trash reminder")
+        Text(
+            "Remind me to empty the trash when it's bigger than:",
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+            TrashPolicy.LIMIT_OPTIONS_MB.forEachIndexed { index, mb ->
+                SegmentedButton(
+                    selected = trashLimitMb == mb,
+                    onClick = {
+                        trashLimitMb = mb
+                        app.prefs.trashLimitMb = mb
+                        app.prefs.lastTrashReminderMs = 0L // remind again under the new limit
+                    },
+                    shape = SegmentedButtonDefaults.itemShape(index, TrashPolicy.LIMIT_OPTIONS_MB.size),
+                ) { Text(if (mb < 1024) "$mb MB" else "${mb / 1024} GB") }
+            }
+        }
+        Text(
+            "About 1 GB is a day of audio. You get at most one reminder a day, and also one when the phone is low on space. " +
+                "If the phone gets down to 1 GB free, Memory deletes the oldest trash first so the phone keeps working.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        HorizontalDivider()
+        Section("Speaker colours")
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Colour voices by who's speaking", style = MaterialTheme.typography.bodyLarge)
+                Text(
+                    "Finds speech among music and noise and gives each voice its own colour on the waveform. " +
+                        "The speech models are built into the app and run on this phone only. Memory has no internet access. " +
+                        "Uses a little more battery.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = speakerColors,
+                onCheckedChange = {
+                    speakerColors = it
+                    app.prefs.speakerColors = it
+                    RecorderService.refreshNotification(context)
+                },
+            )
+        }
+        if (speakerColors) {
+            Text(
+                when (speakerStatus.phase) {
+                    SpeakerStatus.Phase.Loading -> "Loading the speech models…"
+                    SpeakerStatus.Phase.Running ->
+                        "Listening · ${speakerStatus.voices} ${if (speakerStatus.voices == 1) "voice" else "voices"} known" +
+                            if (speakerStatus.msPerVoiceprint > 0) " · ${speakerStatus.msPerVoiceprint} ms per voiceprint" else ""
+                    SpeakerStatus.Phase.Failed -> "Couldn't run the speech models: ${speakerStatus.error}"
+                    SpeakerStatus.Phase.Off -> "Starts when recording is on"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (speakerStatus.phase == SpeakerStatus.Phase.Failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary,
+            )
+            Text("Colours at a time: $maxColors", style = MaterialTheme.typography.bodyMedium)
+            Slider(
+                value = maxColors.toFloat(),
+                onValueChange = { maxColors = it.roundToInt() },
+                onValueChangeFinished = { app.prefs.maxColors = maxColors },
+                valueRange = 2f..SpeakerLabels.MAX_COLORS.toFloat(),
+                steps = SpeakerLabels.MAX_COLORS - 3,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                SpeakerPalette.colors.take(maxColors).forEach { color ->
+                    Box(
+                        Modifier
+                            .padding(end = 4.dp)
+                            .size(14.dp)
+                            .background(color, CircleShape),
+                    )
+                }
+            }
+            Text(
+                "When more voices than that are around, the colour unused the longest is given to the new voice.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text("Telling voices apart", style = MaterialTheme.typography.bodyMedium)
+            Slider(
+                value = voiceThreshold,
+                onValueChange = { voiceThreshold = (it * 20).roundToInt() / 20f },
+                onValueChangeFinished = { app.prefs.voiceMatchThreshold = voiceThreshold },
+                valueRange = 0.35f..0.55f,
+                steps = 3,
+            )
+            Row {
+                Text("Fewer speakers", style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1f))
+                Text("More speakers", style = MaterialTheme.typography.labelSmall)
+            }
+            Text(
+                "If one person keeps getting two colours, slide towards Fewer. If two people share a colour, slide towards More. " +
+                    "Changes apply to new audio.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
 
         HorizontalDivider()
         Section("Notification")
