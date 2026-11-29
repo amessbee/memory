@@ -61,6 +61,7 @@ import com.mudassir.memory.ui.SavedViewModel
 import com.mudassir.memory.ui.SettingsScreen
 import com.mudassir.memory.ui.TrashScreen
 import com.mudassir.memory.ui.TrashViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -70,9 +71,19 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        // Don't move blocks to the trash while someone is looking at them.
+        // Don't move blocks to the trash while someone is looking at them. But on opening, first tidy up
+        // what should have moved while the app was open last time (or while recording was off), so the
+        // Record tab shows just the current and previous block.
         lifecycle.addObserver(object : DefaultLifecycleObserver {
-            override fun onStart(owner: LifecycleOwner) = RetentionHold.acquire()
+            override fun onStart(owner: LifecycleOwner) {
+                RetentionHold.acquire()
+                val app = memoryApp
+                app.scope.launch(Dispatchers.IO) {
+                    // Skipped if an export is reading the files (it holds too).
+                    app.store.cleanup(System.currentTimeMillis(), app.prefs.blockMs, ownHolds = 1)
+                }
+            }
+
             override fun onStop(owner: LifecycleOwner) = RetentionHold.release()
         })
         if (savedInstanceState == null) requestedTab.value = intent?.getStringExtra(EXTRA_OPEN_TAB)
@@ -110,7 +121,6 @@ private fun MemoryRoot(requestedTab: MutableState<String?>) {
     val trashVm: TrashViewModel = viewModel()
     val lifecycleOwner = LocalLifecycleOwner.current
     val status by RecorderStatus.state.collectAsStateWithLifecycle()
-    val level by RecorderStatus.level.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     var tab by rememberSaveable { mutableIntStateOf(Tab.Record.ordinal) }
@@ -186,7 +196,6 @@ private fun MemoryRoot(requestedTab: MutableState<String?>) {
             Tab.Record -> RecordScreen(
                 vm = clipVm,
                 status = status,
-                level = level,
                 blockMinutes = blockMinutes,
                 onStart = requestStart,
                 onStop = { confirmStop = true },

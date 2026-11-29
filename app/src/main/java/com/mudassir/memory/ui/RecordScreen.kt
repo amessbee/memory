@@ -1,11 +1,5 @@
 package com.mudassir.memory.ui
 
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -43,12 +37,14 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -64,12 +60,13 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.mudassir.memory.audio.SavedRanges
 import com.mudassir.memory.service.RecorderStatus
+import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 @Composable
 fun RecordScreen(
     vm: ClipViewModel,
     status: RecorderStatus.State,
-    level: Float,
     blockMinutes: Int,
     onStart: () -> Unit,
     onStop: () -> Unit,
@@ -83,29 +80,38 @@ fun RecordScreen(
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) { vm.refreshLoop() }
     }
     var showSaveDialog by remember { mutableStateOf(false) }
+    val editing = vm.loaded && !vm.timeline.isEmpty
 
-    Column(
+    Box(
         Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(contentPadding)
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+            .padding(contentPadding),
     ) {
-        StatusCard(
-            status = status,
-            level = level,
-            blockMinutes = blockMinutes,
-            formatter = formatter,
-            saving = vm.saving,
-            onStart = onStart,
-            onStop = onStop,
-            onQuickSave = { vm.saveLast(it) },
-        )
-        when {
-            !vm.loaded -> Unit
-            vm.timeline.isEmpty -> HowItWorks(blockMinutes)
-            else -> ClipEditor(vm, formatter, onSave = { showSaveDialog = true }, onOpenTrash = onOpenTrash)
+        Column(
+            Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp)
+                .padding(bottom = if (editing) SELECTION_BAR_HEIGHT else 0.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            StatusCard(
+                status = status,
+                blockMinutes = blockMinutes,
+                formatter = formatter,
+                saving = vm.saving,
+                onStart = onStart,
+                onStop = onStop,
+                onQuickSave = { vm.saveLast(it) },
+            )
+            when {
+                !vm.loaded -> Unit
+                vm.timeline.isEmpty -> HowItWorks(blockMinutes)
+                else -> ClipEditor(vm, formatter, onOpenTrash = onOpenTrash)
+            }
+        }
+        if (editing) {
+            SelectionBar(vm, formatter, onSave = { showSaveDialog = true }, modifier = Modifier.align(Alignment.BottomCenter))
         }
     }
 
@@ -125,7 +131,6 @@ fun RecordScreen(
 @Composable
 private fun StatusCard(
     status: RecorderStatus.State,
-    level: Float,
     blockMinutes: Int,
     formatter: TimeFormatter,
     saving: Boolean,
@@ -172,9 +177,17 @@ private fun StatusCard(
                 }
             }
             if (status.running) {
-                val animatedLevel by animateFloatAsState(level, label = "level")
+                // Sampled a few times a second and not animated: every redraw of this screen also redraws the
+                // waveforms, so a meter animating at 60 fps kept the phone busy the whole time the app was open.
+                var level by remember { mutableFloatStateOf(0f) }
+                LaunchedEffect(Unit) {
+                    while (true) {
+                        level = (RecorderStatus.level.value * 20).roundToInt() / 20f
+                        delay(250)
+                    }
+                }
                 LinearProgressIndicator(
-                    progress = { animatedLevel },
+                    progress = { level },
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 14.dp),
@@ -201,17 +214,19 @@ private fun StatusCard(
 
 @Composable
 private fun RecordingDot(active: Boolean) {
-    val transition = rememberInfiniteTransition(label = "pulse")
-    val pulse by transition.animateFloat(
-        initialValue = 1f,
-        targetValue = 0.35f,
-        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
-        label = "pulse",
-    )
+    // Blinks in steps rather than a smooth pulse, which would redraw the screen 60 times a second.
+    var dim by remember { mutableStateOf(false) }
+    LaunchedEffect(active) {
+        dim = false
+        while (active) {
+            delay(900)
+            dim = !dim
+        }
+    }
     Box(
         Modifier
             .size(14.dp)
-            .alpha(if (active) pulse else 1f)
+            .alpha(if (active && dim) 0.35f else 1f)
             .background(if (active) Color(0xFFE53935) else MaterialTheme.colorScheme.outline, CircleShape),
     )
 }
@@ -237,7 +252,7 @@ private fun HowItWorks(blockMinutes: Int) {
 }
 
 @Composable
-private fun ClipEditor(vm: ClipViewModel, formatter: TimeFormatter, onSave: () -> Unit, onOpenTrash: () -> Unit) {
+private fun ClipEditor(vm: ClipViewModel, formatter: TimeFormatter, onOpenTrash: () -> Unit) {
     val savedRanges by SavedRanges.ranges.collectAsState()
     val timeline = vm.timeline
     val player = vm.player
@@ -365,22 +380,50 @@ private fun ClipEditor(vm: ClipViewModel, formatter: TimeFormatter, onSave: () -
                 onPlus = { vm.nudgeEnd(1_000) },
                 onMark = { vm.endAtPlayhead() },
             )
+        }
+    }
+}
 
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                FilledTonalButton(onClick = { vm.togglePlaySelection() }, modifier = Modifier.weight(1f)) {
-                    Icon(if (player.active) Icons.Filled.Stop else Icons.Filled.PlayArrow, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (player.active) "Stop" else "Play ${Fmt.duration(vm.selectionMs)}")
-                }
-                Button(
-                    onClick = onSave,
-                    enabled = !vm.saving && vm.selectionMs >= ClipViewModel.MIN_SELECTION_MS,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Icon(Icons.Filled.ContentCut, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (vm.saving) "Saving…" else "Save clip")
-                }
+private val SELECTION_BAR_HEIGHT = 76.dp
+
+/** Always on screen while there's audio to clip, so Play and Save never scroll out of reach. */
+@Composable
+private fun SelectionBar(vm: ClipViewModel, formatter: TimeFormatter, onSave: () -> Unit, modifier: Modifier = Modifier) {
+    val player = vm.player
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        tonalElevation = 3.dp,
+        shadowElevation = 8.dp,
+    ) {
+        Row(
+            Modifier
+                .height(SELECTION_BAR_HEIGHT)
+                .padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("${Fmt.duration(vm.selectionMs)} selected", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "${formatter.tick(vm.selStart, true)}–${formatter.tick(vm.selEnd, true)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
+            FilledTonalButton(onClick = { vm.togglePlaySelection() }, contentPadding = PaddingValues(horizontal = 14.dp)) {
+                Icon(if (player.active) Icons.Filled.Stop else Icons.Filled.PlayArrow, contentDescription = null)
+                Spacer(Modifier.width(4.dp))
+                Text(if (player.active) "Stop" else "Play")
+            }
+            Button(
+                onClick = onSave,
+                enabled = !vm.saving && vm.selectionMs >= ClipViewModel.MIN_SELECTION_MS,
+                contentPadding = PaddingValues(horizontal = 14.dp),
+            ) {
+                Icon(Icons.Filled.ContentCut, contentDescription = null)
+                Spacer(Modifier.width(4.dp))
+                Text(if (vm.saving) "Saving…" else "Save")
             }
         }
     }

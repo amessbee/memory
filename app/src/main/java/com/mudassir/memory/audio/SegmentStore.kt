@@ -27,6 +27,7 @@ data class Segment(
 object RetentionHold {
     private val count = AtomicInteger(0)
     val isHeld: Boolean get() = count.get() > 0
+    val holders: Int get() = count.get()
     fun acquire() {
         count.incrementAndGet()
     }
@@ -87,10 +88,11 @@ class SegmentStore(val dir: File) {
 
     /**
      * Keeps the block containing [nowMs] and the one before it in the buffer and moves everything
-     * older to the trash. Returns the number of segments moved.
+     * older to the trash. Returns the number of segments moved. Does nothing while [RetentionHold]
+     * is held, except for [ownHolds] the caller itself has taken.
      */
-    fun cleanup(nowMs: Long, blockMs: Long): Int {
-        if (RetentionHold.isHeld) return 0
+    fun cleanup(nowMs: Long, blockMs: Long, ownHolds: Int = 0): Int {
+        if (RetentionHold.holders > ownHolds) return 0
         val oldestKept = Blocks.index(nowMs, blockMs) - 1
         var moved = 0
         for (segment in list()) {
@@ -127,6 +129,22 @@ class SegmentStore(val dir: File) {
             val length = file.length()
             if (file.delete()) freed += length
         }
+        return freed
+    }
+
+    /** Permanently deletes the trashed block that starts at [blockStartMs]. Returns the bytes freed. */
+    fun deleteTrashBlock(blockStartMs: Long, blockMs: Long): Long {
+        val index = Blocks.index(blockStartMs, blockMs)
+        var freed = 0L
+        for (segment in listTrash()) {
+            if (Blocks.index(segment.startMs, blockMs) != index) continue
+            val length = segment.bytes
+            segment.audioFile.delete()
+            segment.levelFile.delete()
+            segment.speakerFile.delete()
+            freed += length
+        }
+        trashDir.setLastModified(System.currentTimeMillis()) // the Record tab reloads when this changes
         return freed
     }
 

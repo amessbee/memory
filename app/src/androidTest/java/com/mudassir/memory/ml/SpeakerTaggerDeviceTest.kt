@@ -13,97 +13,62 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Runs the real speaker analyser, with the bundled models, on a 152 s test conversation (8 voices:
- * a child-like voice, adults of both sexes, real recordings of three similar adult men; music
- * underneath) at the recorder's 44.1 kHz, and scores the result against the known speakers.
+ * Runs the real speaker analyser, with the bundled models, at the recorder's 44.1 kHz, and scores it
+ * against known speakers (one int32 id per 1024-sample frame, -1 = no speech) on two recordings:
+ * - conversation: 152 s, 8 voices (a child-like voice, adults of both sexes, real recordings of
+ *   three similar adult men) with music underneath;
+ * - realroom: 86 s, 3 synthetic voices taking turns, played through a laptop speaker and recorded
+ *   by the phone's microphone across a room.
+ * Both are optional test assets in ml/test-assets (see tools/speaker-eval/README.md).
  */
 @RunWith(AndroidJUnit4::class)
 class SpeakerTaggerDeviceTest {
-    /** Runs the analyser over raw 44.1 kHz PCM and returns the labels, one per frame. */
-    private fun analyse(pcm: ShortArray, settings: SpeakerTagger.Settings): ByteArray {
-        val app = InstrumentationRegistry.getInstrumentation().targetContext
-        val dir = File(app.cacheDir, "speaker-test").apply { deleteRecursively(); mkdirs() }
-        File(dir, "seg_0_44100.aac").writeText("stand-in")
-        val labelFile = File(dir, "seg_0_44100.spk")
-        val tagger = SpeakerTagger(app.assets, null) { settings }
-        tagger.start()
-        tagger.onSegment(labelFile, 0)
-        var i = 0
-        while (i < pcm.size) {
-            val n = minOf(2048, pcm.size - i)
-            while (tagger.pendingJobs > 200) SystemClock.sleep(2)
-            tagger.onPcm(pcm.copyOfRange(i, i + n), n, i.toLong())
-            i += n
-        }
-        tagger.stop()
-        tagger.join(120_000)
-        return labelFile.readBytes()
-    }
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val testAssets = instrumentation.context.assets
 
-    /** One character per ~0.5 s: _ background, ? speech, A-L voice colours. */
-    private fun timeline(labels: ByteArray): String = buildString {
-        for (i in labels.indices step 22) {
-            val chunk = labels.copyOfRange(i, minOf(labels.size, i + 22)).map { it.toInt() }
-            val best = chunk.maxBy { v -> (if (v >= SpeakerLabels.FIRST_SPEAKER) 1000 else 0) + chunk.count { it == v } }
-            append(
-                when (best) {
-                    0 -> '.'
-                    1 -> '_'
-                    2 -> '?'
-                    else -> 'A' + (best - SpeakerLabels.FIRST_SPEAKER)
-                },
-            )
-        }
-    }
+    private fun has(name: String) = testAssets.list("")!!.contains(name)
 
-    /** A real recording from the phone's microphone (optional test asset), printed as a timeline. */
-    @Test
-    fun labelsARealRoomRecording() {
-        val testAssets = InstrumentationRegistry.getInstrumentation().context.assets
-        assumeTrue("room recording not present", testAssets.list("")!!.contains("realroom.pcm"))
-        val pcm = ByteBuffer.wrap(testAssets.open("realroom.pcm").readBytes()).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+    private fun pcm(name: String): ShortArray =
+        ByteBuffer.wrap(testAssets.open(name).readBytes()).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
             .let { buf -> ShortArray(buf.remaining()).also { buf.get(it) } }
-        for (threshold in listOf(0.4f, SpeakerTagger.DEFAULT_THRESHOLD)) {
-            val line = timeline(analyse(pcm, SpeakerTagger.Settings(12, threshold)))
-            Log.i("SpeakerTaggerDeviceTest", "room $threshold: $line")
-        }
-    }
 
-    @Test
-    fun labelsATestConversation() {
-        val instrumentation = InstrumentationRegistry.getInstrumentation()
-        val app = instrumentation.targetContext
-        val testAssets = instrumentation.context.assets
-        assumeTrue("test conversation not present", testAssets.list("")!!.contains("conversation.pcm"))
-
-        val pcm = ByteBuffer.wrap(testAssets.open("conversation.pcm").readBytes()).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-            .let { buf -> ShortArray(buf.remaining()).also { buf.get(it) } }
-        val truth = ByteBuffer.wrap(testAssets.open("conversation.truth").readBytes()).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer()
+    private fun truth(name: String): IntArray =
+        ByteBuffer.wrap(testAssets.open(name).readBytes()).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer()
             .let { buf -> IntArray(buf.remaining()).also { buf.get(it) } }
 
+    /** Runs the analyser over raw 44.1 kHz PCM, faster than real time, and returns one label per frame. */
+    private fun analyse(pcm: ShortArray, threshold: Float): Pair<ByteArray, Double> {
+        val app = instrumentation.targetContext
         val dir = File(app.cacheDir, "speaker-test").apply { deleteRecursively(); mkdirs() }
         File(dir, "seg_0_44100.aac").writeText("stand-in")
         val labelFile = File(dir, "seg_0_44100.spk")
-
-        val tagger = SpeakerTagger(app.assets, null) {
-            SpeakerTagger.Settings(maxColors = 12, threshold = SpeakerTagger.DEFAULT_THRESHOLD)
-        }
+        val tagger = SpeakerTagger(app.assets, null) { SpeakerTagger.Settings(maxColors = 12, threshold = threshold) }
         val started = SystemClock.elapsedRealtime()
         tagger.start()
         tagger.onSegment(labelFile, 0)
         var i = 0
         while (i < pcm.size) {
             val n = minOf(2048, pcm.size - i)
-            while (tagger.pendingJobs > 200) SystemClock.sleep(2) // faster than real time, without dropping audio
+            while (tagger.pendingJobs > 200) SystemClock.sleep(2) // without dropping audio
             tagger.onPcm(pcm.copyOfRange(i, i + n), n, i.toLong())
             i += n
         }
         tagger.stop()
         tagger.join(120_000)
         val seconds = (SystemClock.elapsedRealtime() - started) / 1000.0
-        val audioSeconds = pcm.size / 44_100.0
+        return labelFile.readBytes() to (pcm.size / 44_100.0) / seconds
+    }
 
-        val labels = labelFile.readBytes()
+    private class Score(val found: Double, val falseSpeech: Double, val purity: Double, val coverage: Double, val colours: Int, val speedup: Double) {
+        override fun toString() =
+            "speech found ${pct(found)}, background marked as speech ${pct(falseSpeech)}; $colours colours; " +
+                "purity ${pct(purity)}, coverage ${pct(coverage)}; ${"%.1f".format(speedup)}x real time; " +
+                "${SpeakerStatus.state.value.msPerVoiceprint} ms per voiceprint"
+
+        private fun pct(v: Double) = "${"%.0f".format(v * 100)}%"
+    }
+
+    private fun score(labels: ByteArray, truth: IntArray, speedup: Double): Score {
         val frames = minOf(labels.size, truth.size)
         var speech = 0
         var found = 0
@@ -123,23 +88,67 @@ class SpeakerTaggerDeviceTest {
             }
         }
         val total = confusion.values.sum().toDouble()
-        val purity = confusion.entries.groupBy { it.key.second }.values.sumOf { g -> g.maxOf { it.value } } / total
-        val coverage = confusion.entries.groupBy { it.key.first }.values.sumOf { g -> g.maxOf { it.value } } / total
-        val colours = confusion.keys.map { it.second }.toSet().size
-        val report = "audio ${"%.0f".format(audioSeconds)} s analysed in ${"%.1f".format(seconds)} s " +
-            "(${"%.1f".format(audioSeconds / seconds)}x real time); speech found ${100 * found / speech}%, " +
-            "background marked as speech ${100 * falseSpeech / background}%; $colours colours for 8 speakers; " +
-            "purity ${"%.0f".format(purity * 100)}%, coverage ${"%.0f".format(coverage * 100)}%; " +
-            "${SpeakerStatus.state.value.msPerVoiceprint} ms per voiceprint"
-        Log.i("SpeakerTaggerDeviceTest", report)
-        println(report)
+        return Score(
+            found = found.toDouble() / speech,
+            falseSpeech = falseSpeech.toDouble() / background,
+            purity = confusion.entries.groupBy { it.key.second }.values.sumOf { g -> g.maxOf { it.value } } / total,
+            coverage = confusion.entries.groupBy { it.key.first }.values.sumOf { g -> g.maxOf { it.value } } / total,
+            colours = confusion.keys.map { it.second }.toSet().size,
+            speedup = speedup,
+        )
+    }
 
-        assertTrue(report, found.toDouble() / speech > 0.75)
-        assertTrue(report, falseSpeech.toDouble() / background < 0.10)
+    /** One character per ~0.5 s: _ background, ? speech, A-L voice colours. */
+    private fun timeline(labels: ByteArray): String = buildString {
+        for (i in labels.indices step 22) {
+            val chunk = labels.copyOfRange(i, minOf(labels.size, i + 22)).map { it.toInt() }
+            val best = chunk.maxBy { v -> (if (v >= SpeakerLabels.FIRST_SPEAKER) 1000 else 0) + chunk.count { it == v } }
+            append(
+                when (best) {
+                    0 -> '.'
+                    1 -> '_'
+                    2 -> '?'
+                    else -> 'A' + (best - SpeakerLabels.FIRST_SPEAKER)
+                },
+            )
+        }
+    }
+
+    private fun run(name: String, threshold: Float = SpeakerTagger.DEFAULT_THRESHOLD): Score {
+        val (labels, speedup) = analyse(pcm("$name.pcm"), threshold)
+        val score = score(labels, truth("$name.truth"), speedup)
+        val report = "$name at $threshold: $score\n  ${timeline(labels)}"
+        Log.i(TAG, report)
+        println(report)
+        return score
+    }
+
+    @Test
+    fun labelsATestConversation() {
+        assumeTrue("test conversation not present", has("conversation.pcm") && has("conversation.truth"))
+        val s = run("conversation")
+        assertTrue("$s", s.found > 0.75)
+        assertTrue("$s", s.falseSpeech < 0.10)
         // Purity (a colour = one person) matters more than coverage (a person = one colour): merging the
         // child with an adult hides the moments we're after, an extra colour for one voice doesn't.
-        assertTrue(report, purity > 0.90 && coverage > 0.80)
-        assertTrue(report, colours in 6..12)
-        assertTrue(report, audioSeconds / seconds > 2) // comfortably faster than real time
+        assertTrue("$s", s.purity > 0.95 && s.coverage > 0.85)
+        assertTrue("$s", s.colours in 8..12)
+        assertTrue("$s", s.speedup > 2) // comfortably faster than real time
+    }
+
+    /** The case that used to fail: through a room, the child-like voice merged with an adult. */
+    @Test
+    fun labelsARealRoomRecording() {
+        assumeTrue("room recording not present", has("realroom.pcm") && has("realroom.truth"))
+        val s = run("realroom")
+        assertTrue("$s", s.purity > 0.95 && s.coverage > 0.85)
+        assertTrue("$s", s.colours in 3..4)
+        // Neighbouring settings on the slider, logged for tuning.
+        run("realroom", SpeakerTagger.DEFAULT_THRESHOLD - 0.05f)
+        run("realroom", SpeakerTagger.DEFAULT_THRESHOLD + 0.05f)
+    }
+
+    private companion object {
+        const val TAG = "SpeakerTaggerDeviceTest"
     }
 }

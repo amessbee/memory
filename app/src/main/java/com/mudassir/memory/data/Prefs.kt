@@ -34,14 +34,20 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_SPEAKER_COLORS, true)
         set(value) = sp.edit().putBoolean(KEY_SPEAKER_COLORS, value).apply()
 
+    /** Stop colouring voices while Battery Saver is on. Off by default: some people keep it on all the time. */
+    var pauseColorsOnBatterySaver: Boolean
+        get() = sp.getBoolean(KEY_PAUSE_ON_BATTERY_SAVER, false)
+        set(value) = sp.edit().putBoolean(KEY_PAUSE_ON_BATTERY_SAVER, value).apply()
+
     /** At most this many speaker colours at a time (2–12). */
     var maxColors: Int
         get() = sp.getInt(KEY_MAX_COLORS, SpeakerLabels.MAX_COLORS)
         set(value) = sp.edit().putInt(KEY_MAX_COLORS, value.coerceIn(2, SpeakerLabels.MAX_COLORS)).apply()
 
-    /** How closely two stretches of speech must match to count as the same person (0.35–0.55). */
+    /** How closely two runs of speech must match to count as the same person (0.40–0.60). */
     var voiceMatchThreshold: Float
         get() = sp.getFloat(KEY_VOICE_THRESHOLD, SpeakerTagger.DEFAULT_THRESHOLD)
+            .coerceIn(SpeakerTagger.MIN_THRESHOLD, SpeakerTagger.MAX_THRESHOLD)
         set(value) = sp.edit().putFloat(KEY_VOICE_THRESHOLD, value).apply()
 
     val speakerSettings: SpeakerTagger.Settings get() = SpeakerTagger.Settings(maxColors, voiceMatchThreshold)
@@ -58,6 +64,9 @@ class Prefs(context: Context) {
         const val KEY_LAST_TRASH_REMINDER = "last_trash_reminder"
         const val KEY_SPEAKER_COLORS = "speaker_colors"
         const val KEY_MAX_COLORS = "max_colors"
-        const val KEY_VOICE_THRESHOLD = "voice_threshold"
+        const val KEY_PAUSE_ON_BATTERY_SAVER = "pause_colors_on_battery_saver"
+        // v2: voices are now compared over whole runs of speech, which needs a different scale, so a
+        // value chosen for version 1.1 (1.5 s voiceprints) is not carried over.
+        const val KEY_VOICE_THRESHOLD = "voice_threshold_v2"
     }
 }

@@ -57,6 +57,30 @@ class TrashTest {
     }
 
     @Test
+    fun openingTheAppTidiesUpUnlessAnExportIsRunning() {
+        val store = SegmentStore(dir)
+        val now = Blocks.start(1_000_000, block) + 60_000
+        segment(store, Blocks.startOf(now, block) - 3 * block + 1_000)
+        RetentionHold.acquire() // the app on screen
+        assertEquals(0, store.cleanup(now, block)) // the recorder leaves it while it's on screen
+        RetentionHold.acquire() // an export reading the files
+        assertEquals(0, store.cleanup(now, block, ownHolds = 1))
+        RetentionHold.release()
+        assertEquals(1, store.cleanup(now, block, ownHolds = 1)) // opening the app
+    }
+
+    @Test
+    fun deletingOneBlockKeepsTheOthers() {
+        val (store, current) = storeWithTrash()
+        val freed = store.deleteTrashBlock(current - 3 * block + 1_000, block)
+        assertEquals(2 * 1_010L, freed) // both segments of that block
+        val left = TrashBlock.group(store.listTrash(), block).map { it.startMs }
+        assertEquals(listOf(current - 4 * block, current - 2 * block).map { it + 1_000 }, left)
+        assertEquals(1, store.list().size) // the live buffer is untouched
+        assertTrue(store.trashDir.listFiles()!!.none { it.name.startsWith("seg_${current - 3 * block}") })
+    }
+
+    @Test
     fun emptyTrashDeletesOnlyTheTrash() {
         val (store, _) = storeWithTrash()
         val freed = store.emptyTrash()

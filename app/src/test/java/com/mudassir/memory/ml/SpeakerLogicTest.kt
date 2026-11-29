@@ -151,6 +151,33 @@ class SpeakerLogicTest {
     }
 
     @Test
+    fun voiceprintsGroupIntoRunsOfOneVoice() {
+        val a = unit(1f, 0.1f, 0f)
+        val a2 = unit(0.9f, 0.3f, 0.1f)
+        val b = unit(0f, 0.2f, 1f)
+        // Two people with no pause between them: A A B B, with a too-short piece in the middle.
+        val runs = SpeakerTagger.groupRuns(listOf(a, a2, null, b, b), SpeakerTagger.CHANGE_SIMILARITY)
+        assertArrayEquals(intArrayOf(0, 0, -1, 1, 1), runs)
+        // One person throughout: one run, so they are matched once, on all of their speech.
+        assertArrayEquals(intArrayOf(0, 0, 0), SpeakerTagger.groupRuns(listOf(a, a2, a), SpeakerTagger.CHANGE_SIMILARITY))
+        assertArrayEquals(intArrayOf(-1), SpeakerTagger.groupRuns(listOf(null), SpeakerTagger.CHANGE_SIMILARITY))
+    }
+
+    @Test
+    fun forgottenVoicesStartAfresh() {
+        val c = SpeakerClusterer()
+        val first = c.assign(unit(1f, 0f, 0f), 0.5f, 1)
+        c.clear()
+        assertEquals(0, c.count)
+        assertNotEquals(first, c.assign(unit(1f, 0f, 0f), 0.5f, 2))
+        val slots = ColorSlots()
+        slots.slotFor(7, 12, 1)
+        slots.slotFor(8, 12, 2)
+        slots.clear()
+        assertEquals(0, slots.slotFor(9, 12, 3)) // colours are free again
+    }
+
+    @Test
     fun timelineSummarisesLabelsPerBucket() {
         val frameMs = 1000.0 / 1024 * 1024 / 44.1 // ~23.2 ms
         val n = 100

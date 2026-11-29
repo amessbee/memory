@@ -9,6 +9,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.mudassir.memory.audio.Blocks
 import com.mudassir.memory.audio.Timeline
+import com.mudassir.memory.audio.TimelineLoader
 import com.mudassir.memory.audio.TrashBlock
 import com.mudassir.memory.data.ClipNames
 import com.mudassir.memory.data.NothingRecordedException
@@ -63,6 +64,7 @@ class ClipViewModel(application: Application) : AndroidViewModel(application) {
     private var archiveWindow: LongRange? = null
     private var pendingSelection: LongRange? = null
     private var trashStamp = -1L
+    private val loader = TimelineLoader()
 
     val player = PreviewPlayer(application, app.exporter, app.scope)
 
@@ -104,7 +106,7 @@ class ClipViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 null
             }
-            Timeline.load(segments) to trash
+            loader.load(segments) to trash
         }
         if (window != archiveWindow) return // switched between live and trash while loading
         trashStamp = stamp

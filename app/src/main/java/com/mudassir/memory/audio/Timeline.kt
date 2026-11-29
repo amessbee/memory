@@ -70,6 +70,22 @@ class Timeline(val segments: List<SegmentLevels>) {
         return out
     }
 
+    /**
+     * Stretches of at least [minMs] within [fromMs, toMs) where nothing was recorded (recording was
+     * off, the app was stopped, the microphone was busy). Clipped to [fromMs, toMs).
+     */
+    fun gaps(fromMs: Long, toMs: Long, minMs: Long = MIN_GAP_MS): List<LongRange> {
+        val out = ArrayList<LongRange>()
+        var lastEnd = Long.MIN_VALUE
+        for (seg in segments.sortedBy { it.startMs }) {
+            if (lastEnd != Long.MIN_VALUE && seg.startMs - lastEnd >= minMs && seg.startMs > fromMs && lastEnd < toMs) {
+                out += maxOf(lastEnd, fromMs)..minOf(seg.startMs, toMs)
+            }
+            lastEnd = maxOf(lastEnd, seg.endMs)
+        }
+        return out
+    }
+
     /** Calls [action] with the frame range [i0, i1) of each segment that falls in each bucket. */
     private inline fun forEachBucket(
         fromMs: Long,
@@ -95,18 +111,55 @@ class Timeline(val segments: List<SegmentLevels>) {
 
     companion object {
         val EMPTY = Timeline(emptyList())
+        const val MIN_GAP_MS = 2_000L
 
-        fun load(segments: List<Segment>): Timeline = Timeline(
-            segments.mapNotNull { segment ->
-                val levels = runCatching { segment.levelFile.readBytes() }.getOrNull()
-                if (levels == null || levels.isEmpty()) {
-                    null
-                } else {
-                    val speakers = segment.speakerFile.takeIf { it.isFile }?.let { runCatching { it.readBytes() }.getOrNull() }
-                    SegmentLevels(segment.startMs, segment.frameMs, levels, speakers)
-                }
-            },
-        )
+        fun load(segments: List<Segment>): Timeline = Timeline(segments.mapNotNull(::read))
+
+        internal fun read(segment: Segment): SegmentLevels? {
+            val levels = runCatching { segment.levelFile.readBytes() }.getOrNull()
+            if (levels == null || levels.isEmpty()) return null
+            val speakers = segment.speakerFile.takeIf { it.isFile }?.let { runCatching { it.readBytes() }.getOrNull() }
+            return SegmentLevels(segment.startMs, segment.frameMs, levels, speakers)
+        }
+    }
+}
+
+/**
+ * Loads [Timeline]s again and again (the Record tab refreshes every second), reading only the
+ * files that changed since last time: normally just the segment being recorded. Without this, an
+ * app left open for hours re-read every hour of loudness and speaker labels each second.
+ */
+class TimelineLoader {
+    private class Entry(val levelBytes: Long, val speakerBytes: Long, val speakerModified: Long, val levels: SegmentLevels)
+
+    private val cache = HashMap<String, Entry>()
+
+    /** Number of files actually read by the last [load] (tests). */
+    var lastReads = 0
+        private set
+
+    @Synchronized
+    fun load(segments: List<Segment>): Timeline {
+        lastReads = 0
+        val seen = HashSet<String>()
+        val loaded = segments.mapNotNull { segment ->
+            // By name: a segment keeps it when it moves to the trash.
+            val key = segment.audioFile.name
+            seen += key
+            val levelBytes = segment.levelFile.length()
+            val speakerBytes = segment.speakerFile.length()
+            val speakerModified = segment.speakerFile.lastModified()
+            val cached = cache[key]
+            if (cached != null && cached.levelBytes == levelBytes && cached.speakerBytes == speakerBytes &&
+                cached.speakerModified == speakerModified
+            ) {
+                return@mapNotNull cached.levels
+            }
+            lastReads++
+            Timeline.read(segment)?.also { cache[key] = Entry(levelBytes, speakerBytes, speakerModified, it) }
+        }
+        cache.keys.retainAll(seen)
+        return Timeline(loaded)
     }
 }
 

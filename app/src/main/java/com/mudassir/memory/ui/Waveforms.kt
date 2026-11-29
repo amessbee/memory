@@ -1,6 +1,7 @@
 package com.mudassir.memory.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
@@ -17,6 +18,8 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.isSpecified
@@ -24,6 +27,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -127,10 +131,23 @@ internal fun tickLabelLeft(x: Float, textWidth: Float, canvasWidth: Float): Floa
  * `drawText(measurer, text, topLeft)` sizes it to the room right of `topLeft` and throws when that
  * room is negative, which crashed the app whenever a tick was in the last few pixels.
  */
-private fun DrawScope.drawTickLabel(measurer: TextMeasurer, text: String, x: Float, style: TextStyle) {
+private fun DrawScope.drawTickLabel(measurer: TextMeasurer, text: String, x: Float, style: TextStyle): Float? {
     val layout = measurer.measure(text, style)
-    val left = tickLabelLeft(x, layout.size.width.toFloat(), size.width) ?: return
+    val left = tickLabelLeft(x, layout.size.width.toFloat(), size.width) ?: return null
     drawText(layout, topLeft = Offset(left, 0f))
+    return left + layout.size.width // right edge, so the next label can keep clear of it
+}
+
+/** Diagonal hatching over [x0, x1), for time where nothing was recorded. */
+private fun DrawScope.drawHatch(x0: Float, x1: Float, top: Float, height: Float, color: Color, spacing: Float) {
+    if (x1 <= x0) return
+    clipRect(left = x0, top = top, right = x1, bottom = top + height) {
+        var x = x0 - height
+        while (x < x1) {
+            drawLine(color, Offset(x, top + height), Offset(x + height, top), strokeWidth = 1f)
+            x += spacing
+        }
+    }
 }
 
 private enum class Drag { Undecided, Start, End, Pan, Zoom }
@@ -164,7 +181,9 @@ fun DetailWaveform(
     val buckets = if (widthPx > 0) (widthPx / bucketPx).toInt().coerceAtLeast(1) else 0
     val peaks = remember(timeline, viewStart, viewEnd, buckets) { timeline.peaks(viewStart, viewEnd, buckets) }
     val labels = remember(timeline, viewStart, viewEnd, buckets) { timeline.labels(viewStart, viewEnd, buckets) }
+    val gaps = remember(timeline, viewStart, viewEnd) { timeline.gaps(viewStart, viewEnd) }
     val labelStyle = TextStyle(color = colors.onSurfaceVariant, fontSize = 10.sp)
+    val gapStyle = TextStyle(color = colors.onSurfaceVariant, fontSize = 12.sp)
 
     val view by rememberUpdatedState(viewStart to viewEnd)
     val selection by rememberUpdatedState(selStart to selEnd)
@@ -177,6 +196,8 @@ fun DetailWaveform(
     Canvas(
         modifier
             .clipToBounds()
+            // Kept as a texture and redrawn only when the waveform changes, not with every frame of the screen.
+            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
             .onSizeChanged { widthPx = it.width }
             .pointerInput(Unit) {
                 val grab = 28.dp.toPx()
@@ -264,6 +285,20 @@ fun DetailWaveform(
 
         drawRect(colors.surfaceVariant, topLeft = Offset(0f, waveTop), size = Size(w, waveHeight))
 
+        // Time when nothing was recorded: hatched, and labelled where there's room.
+        for (gap in gaps) {
+            val gx0 = x(gap.first).coerceAtLeast(0f)
+            val gx1 = x(gap.last).coerceAtMost(w)
+            drawRect(colors.surface, topLeft = Offset(gx0, waveTop), size = Size(gx1 - gx0, waveHeight))
+            drawHatch(gx0, gx1, waveTop, waveHeight, colors.outlineVariant, 8.dp.toPx())
+            val text = textMeasurer.measure("Not recording", gapStyle)
+            if (gx1 - gx0 > text.size.width + 12.dp.toPx()) {
+                val cx = (gx0 + gx1 - text.size.width) / 2
+                drawRect(colors.surface, topLeft = Offset(cx - 4.dp.toPx(), waveTop + (waveHeight - text.size.height) / 2), size = Size(text.size.width + 8.dp.toPx(), text.size.height.toFloat()))
+                drawText(text, topLeft = Offset(cx, waveTop + (waveHeight - text.size.height) / 2))
+            }
+        }
+
         val sx = x(selStart)
         val ex = x(selEnd)
         drawRect(colors.primary.copy(alpha = 0.16f), topLeft = Offset(sx, waveTop), size = Size(ex - sx, waveHeight))
@@ -330,6 +365,7 @@ fun OverviewStrip(
     val buckets = if (widthPx > 0) (widthPx / with(density) { 2.dp.toPx() }).toInt().coerceAtLeast(1) else 0
     val peaks = remember(timeline, buckets) { timeline.peaks(from, to, buckets) }
     val labels = remember(timeline, buckets) { timeline.labels(from, to, buckets) }
+    val gaps = remember(timeline) { timeline.gaps(from, to) }
     val labelStyle = TextStyle(color = colors.onSurfaceVariant, fontSize = 10.sp)
 
     val range by rememberUpdatedState(from to to)
@@ -337,7 +373,7 @@ fun OverviewStrip(
     fun timeAt(x: Float, width: Int): Long =
         range.first + ((x / width.coerceAtLeast(1)) * (range.second - range.first)).toLong()
 
-    Canvas(
+    Box(
         modifier
             .clipToBounds()
             .onSizeChanged { widthPx = it.width }
@@ -349,62 +385,88 @@ fun OverviewStrip(
                 }
             },
     ) {
-        val w = size.width
-        val h = size.height
-        val labelHeight = 14.dp.toPx()
-        val top = labelHeight
-        val barsHeight = h - top
-        val mid = top + barsHeight / 2
-        val span = (to - from).coerceAtLeast(1L).toFloat()
-        fun x(t: Long): Float = (t - from) / span * w
+        // The whole buffer, cached as a texture: it only changes when the timeline does (once a second),
+        // not while the view is dragged around, which only moves the overlay below.
+        Canvas(
+            Modifier
+                .matchParentSize()
+                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen },
+        ) {
+            val w = size.width
+            val h = size.height
+            val top = 14.dp.toPx()
+            val barsHeight = h - top
+            val mid = top + barsHeight / 2
+            val span = (to - from).coerceAtLeast(1L).toFloat()
+            fun x(t: Long): Float = (t - from) / span * w
 
-        drawRect(colors.surfaceVariant.copy(alpha = 0.6f), topLeft = Offset(0f, top), size = Size(w, barsHeight))
+            drawRect(colors.surfaceVariant.copy(alpha = 0.6f), topLeft = Offset(0f, top), size = Size(w, barsHeight))
+            for (gap in gaps) {
+                val gx0 = x(gap.first)
+                val gx1 = x(gap.last)
+                drawRect(colors.surface, topLeft = Offset(gx0, top), size = Size(gx1 - gx0, barsHeight))
+                drawHatch(gx0, gx1, top, barsHeight, colors.outlineVariant, 6.dp.toPx())
+            }
 
-        if (peaks.isNotEmpty()) {
-            val barWidth = w / peaks.size
-            for (i in peaks.indices) {
-                val v = peaks[i]
-                if (v < 0f) continue
-                val cx = (i + 0.5f) * barWidth
-                val barHeight = max(1.5f, v * (barsHeight - 4f))
-                val label = labels.getOrElse(i) { 0 }.toInt() and 0xFF
-                drawLine(
-                    if (label == 0) colors.onSurfaceVariant.copy(alpha = 0.6f) else SpeakerPalette.colorFor(label, false, colors),
-                    Offset(cx, mid - barHeight / 2),
-                    Offset(cx, mid + barHeight / 2),
-                    strokeWidth = barWidth * 0.7f,
-                )
+            if (peaks.isNotEmpty()) {
+                val barWidth = w / peaks.size
+                for (i in peaks.indices) {
+                    val v = peaks[i]
+                    if (v < 0f) continue
+                    val cx = (i + 0.5f) * barWidth
+                    val barHeight = max(1.5f, v * (barsHeight - 4f))
+                    val label = labels.getOrElse(i) { 0 }.toInt() and 0xFF
+                    drawLine(
+                        if (label == 0) colors.onSurfaceVariant.copy(alpha = 0.6f) else SpeakerPalette.colorFor(label, false, colors),
+                        Offset(cx, mid - barHeight / 2),
+                        Offset(cx, mid + barHeight / 2),
+                        strokeWidth = barWidth * 0.7f,
+                    )
+                }
+            }
+
+            // Start label, then block boundaries: a line each while they're far enough apart to tell apart,
+            // and a label wherever it doesn't run into the one before (the buffer can span many hours).
+            var labelsEnd = drawTickLabel(textMeasurer, formatter.tick(from, false), 0f, labelStyle) ?: 0f
+            val boundaryPx = blockMs / span * w
+            var boundary = Blocks.start(Blocks.index(from, blockMs) + 1, blockMs)
+            while (boundary < to) {
+                val bx = x(boundary)
+                if (boundaryPx >= 4.dp.toPx()) drawLine(colors.outline, Offset(bx, top), Offset(bx, h), strokeWidth = 1.5f)
+                val text = formatter.tick(boundary, false)
+                val left = tickLabelLeft(bx, textMeasurer.measure(text, labelStyle).size.width.toFloat(), w)
+                if (left != null && left > labelsEnd + 6.dp.toPx()) {
+                    labelsEnd = drawTickLabel(textMeasurer, text, bx, labelStyle) ?: labelsEnd
+                }
+                boundary += blockMs
+            }
+
+            for (saved in savedRanges) {
+                if (saved.last < from || saved.first > to) continue
+                val a = x(saved.first)
+                drawRect(colors.tertiary, topLeft = Offset(a, top), size = Size(max(2f, x(saved.last) - a), 3.dp.toPx()))
             }
         }
 
-        // Start label, then one label per block boundary.
-        drawTickLabel(textMeasurer, formatter.tick(from, false), 0f, labelStyle)
-        var boundary = Blocks.start(Blocks.index(from, blockMs) + 1, blockMs)
-        while (boundary < to) {
-            val bx = x(boundary)
-            drawLine(colors.outline, Offset(bx, top), Offset(bx, h), strokeWidth = 1.5f)
-            if (bx > 40.dp.toPx()) {
-                drawTickLabel(textMeasurer, formatter.tick(boundary, false), bx, labelStyle)
-            }
-            boundary += blockMs
+        Canvas(Modifier.matchParentSize()) {
+            val w = size.width
+            val h = size.height
+            val top = 14.dp.toPx()
+            val barsHeight = h - top
+            val span = (to - from).coerceAtLeast(1L).toFloat()
+            fun x(t: Long): Float = (t - from) / span * w
+
+            val sx = x(selStart)
+            drawRect(
+                colors.primary.copy(alpha = 0.45f),
+                topLeft = Offset(sx, h - 5.dp.toPx()),
+                size = Size(max(2f, x(selEnd) - sx), 5.dp.toPx()),
+            )
+
+            val vx = x(viewStart)
+            val vw = max(3.dp.toPx(), x(viewEnd) - vx)
+            drawRect(colors.primary.copy(alpha = 0.12f), topLeft = Offset(vx, top), size = Size(vw, barsHeight))
+            drawRect(colors.primary, topLeft = Offset(vx, top), size = Size(vw, barsHeight), style = Stroke(width = 1.5.dp.toPx()))
         }
-
-        for (saved in savedRanges) {
-            if (saved.last < from || saved.first > to) continue
-            val a = x(saved.first)
-            drawRect(colors.tertiary, topLeft = Offset(a, top), size = Size(max(2f, x(saved.last) - a), 3.dp.toPx()))
-        }
-
-        val sx = x(selStart)
-        drawRect(
-            colors.primary.copy(alpha = 0.45f),
-            topLeft = Offset(sx, h - 5.dp.toPx()),
-            size = Size(max(2f, x(selEnd) - sx), 5.dp.toPx()),
-        )
-
-        val vx = x(viewStart)
-        val vw = max(3.dp.toPx(), x(viewEnd) - vx)
-        drawRect(colors.primary.copy(alpha = 0.12f), topLeft = Offset(vx, top), size = Size(vw, barsHeight))
-        drawRect(colors.primary, topLeft = Offset(vx, top), size = Size(vw, barsHeight), style = Stroke(width = 1.5.dp.toPx()))
     }
 }

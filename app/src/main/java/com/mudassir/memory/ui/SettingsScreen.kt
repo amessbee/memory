@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -35,6 +36,7 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -44,6 +46,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,14 +57,18 @@ import com.mudassir.memory.R
 import com.mudassir.memory.data.SavedClips
 import com.mudassir.memory.data.TrashPolicy
 import com.mudassir.memory.memoryApp
+import com.mudassir.memory.data.BugReport
 import com.mudassir.memory.ml.SpeakerLabels
 import com.mudassir.memory.ml.SpeakerStatus
-import kotlin.math.roundToInt
+import com.mudassir.memory.ml.SpeakerTagger
+import com.mudassir.memory.ml.VoiceMemory
 import com.mudassir.memory.service.RecorderService
 import com.mudassir.memory.service.SaveMomentTileService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -76,9 +83,13 @@ fun SettingsScreen(contentPadding: PaddingValues, onMessage: (String) -> Unit) {
     var freeBytes by remember { mutableLongStateOf(0L) }
     var trashLimitMb by remember { mutableIntStateOf(app.prefs.trashLimitMb) }
     var speakerColors by remember { mutableStateOf(app.prefs.speakerColors) }
+    var pauseOnBatterySaver by remember { mutableStateOf(app.prefs.pauseColorsOnBatterySaver) }
     var maxColors by remember { mutableIntStateOf(app.prefs.maxColors) }
     var voiceThreshold by remember { mutableFloatStateOf(app.prefs.voiceMatchThreshold) }
     val speakerStatus by SpeakerStatus.state.collectAsState()
+    var confirmForget by remember { mutableStateOf(false) }
+    var preparingReport by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
 
     LifecycleResumeEffect(Unit) {
         unrestricted = isIgnoringBatteryOptimizations(context)
@@ -180,13 +191,14 @@ fun SettingsScreen(contentPadding: PaddingValues, onMessage: (String) -> Unit) {
         }
         if (speakerColors) {
             Text(
-                when (speakerStatus.phase) {
-                    SpeakerStatus.Phase.Loading -> "Loading the speech models…"
-                    SpeakerStatus.Phase.Running ->
+                when {
+                    speakerStatus.pausedForBattery -> "Paused while Battery Saver is on. Recording carries on without colours."
+                    speakerStatus.phase == SpeakerStatus.Phase.Loading -> "Loading the speech models…"
+                    speakerStatus.phase == SpeakerStatus.Phase.Running ->
                         "Listening · ${speakerStatus.voices} ${if (speakerStatus.voices == 1) "voice" else "voices"} known" +
                             if (speakerStatus.msPerVoiceprint > 0) " · ${speakerStatus.msPerVoiceprint} ms per voiceprint" else ""
-                    SpeakerStatus.Phase.Failed -> "Couldn't run the speech models: ${speakerStatus.error}"
-                    SpeakerStatus.Phase.Off -> "Starts when recording is on"
+                    speakerStatus.phase == SpeakerStatus.Phase.Failed -> "Couldn't run the speech models: ${speakerStatus.error}"
+                    else -> "Starts when recording is on"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = if (speakerStatus.phase == SpeakerStatus.Phase.Failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary,
@@ -219,7 +231,7 @@ fun SettingsScreen(contentPadding: PaddingValues, onMessage: (String) -> Unit) {
                 value = voiceThreshold,
                 onValueChange = { voiceThreshold = (it * 20).roundToInt() / 20f },
                 onValueChangeFinished = { app.prefs.voiceMatchThreshold = voiceThreshold },
-                valueRange = 0.35f..0.55f,
+                valueRange = SpeakerTagger.MIN_THRESHOLD..SpeakerTagger.MAX_THRESHOLD,
                 steps = 3,
             )
             Row {
@@ -232,6 +244,33 @@ fun SettingsScreen(contentPadding: PaddingValues, onMessage: (String) -> Unit) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Pause while Battery Saver is on", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        "Saves a little battery. Recording carries on, just without colours.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = pauseOnBatterySaver,
+                    onCheckedChange = {
+                        pauseOnBatterySaver = it
+                        app.prefs.pauseColorsOnBatterySaver = it
+                        RecorderService.refreshNotification(context)
+                    },
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Memory remembers voices so people keep their colour. Forget them to start afresh, e.g. after trying different settings.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = { confirmForget = true }) { Text("Forget voices") }
+            }
         }
 
         HorizontalDivider()
@@ -286,6 +325,46 @@ fun SettingsScreen(contentPadding: PaddingValues, onMessage: (String) -> Unit) {
             "Saved clips are .m4a files in ${SavedClips.relativePath} on this phone. They stay there even if Memory is uninstalled, " +
                 "and you can share them from the Saved tab.",
             style = MaterialTheme.typography.bodyMedium,
+        )
+
+        HorizontalDivider()
+        Section("Something wrong?")
+        Text(
+            "Share a bug report: Memory's recent log and any crash, as a text file, through an app you choose " +
+                "(email, chat, Drive…). It contains no audio.",
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        OutlinedButton(
+            onClick = {
+                preparingReport = true
+                scope.launch {
+                    val shared = runCatching { BugReport.share(context) }
+                    preparingReport = false
+                    shared.onFailure { onMessage("Couldn't make the report: ${it.message}") }
+                }
+            },
+            enabled = !preparingReport,
+        ) { Text(if (preparingReport) "Preparing…" else "Share a bug report") }
+        Text(
+            "Memory ${BugReport.versionName(context)}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+
+    if (confirmForget) {
+        AlertDialog(
+            onDismissRequest = { confirmForget = false },
+            title = { Text("Forget voices?") },
+            text = { Text("New speech will get colours as if every voice were new. Colours already on the waveform stay as they are.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmForget = false
+                    VoiceMemory.forget(context)
+                    onMessage("Voices forgotten")
+                }) { Text("Forget") }
+            },
+            dismissButton = { TextButton(onClick = { confirmForget = false }) { Text("Cancel") } },
         )
     }
 }

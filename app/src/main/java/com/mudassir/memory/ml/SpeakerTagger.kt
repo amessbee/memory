@@ -1,5 +1,6 @@
 package com.mudassir.memory.ml
 
+import android.content.Context
 import android.content.res.AssetManager
 import android.os.Process
 import android.os.SystemClock
@@ -18,6 +19,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
 /** What the speaker analyser is doing, for Settings. */
@@ -29,6 +31,8 @@ object SpeakerStatus {
         val voices: Int = 0,
         val msPerVoiceprint: Int = 0,
         val error: String? = null,
+        /** Off for now because Battery Saver is on. */
+        val pausedForBattery: Boolean = false,
     )
 
     private val _state = MutableStateFlow(State())
@@ -37,12 +41,31 @@ object SpeakerStatus {
     internal fun update(change: (State) -> State) = _state.update(change)
 }
 
+/** The voices the analyser knows, kept in `voices.bin` so people keep their colour across restarts. */
+object VoiceMemory {
+    private val generation = AtomicInteger()
+
+    fun file(context: Context) = File(context.noBackupFilesDir, "voices.bin")
+
+    /** Bumped by [forget]; a running analyser notices and starts afresh. */
+    val current: Int get() = generation.get()
+
+    /** Forgets every known voice: new speech gets colours as if heard for the first time. */
+    fun forget(context: Context) {
+        generation.incrementAndGet()
+        file(context).delete()
+        SpeakerStatus.update { it.copy(voices = 0) }
+    }
+}
+
 /**
  * Colours speech by speaker, entirely on the phone:
  * 1. audio is resampled to 16 kHz,
  * 2. Silero VAD finds stretches of speech (and so tells voices from music and noise),
- * 3. each ~1.5 s of speech becomes a voiceprint (3D-Speaker CAM++ embedding),
- * 4. [SpeakerClusterer] groups voiceprints into speakers and [ColorSlots] picks their colours,
+ * 3. each ~1.5 s of speech becomes a voiceprint (3D-Speaker CAM++ embedding); consecutive
+ *    voiceprints that sound alike are averaged into one per run ([groupRuns]), which tells voices
+ *    apart much better than 1.5 s alone,
+ * 4. [SpeakerClusterer] matches each run to a known speaker and [ColorSlots] picks their colours,
  * 5. labels are written to the segment's `.spk` file, one byte per audio frame.
  *
  * Runs on its own low-priority thread. The recorder only hands it copies of the audio; if the
@@ -75,6 +98,10 @@ class SpeakerTagger(
 
     /** Global (recording-rate) sample where the VAD's sample 0 is. */
     private var origin = 0L
+    /** The VAD is fed exactly one window at a time, as the models were tuned (tools/speaker-eval). */
+    private val window = FloatArray(VAD_WINDOW)
+    private var windowFill = 0
+    private var memoryGeneration = VoiceMemory.current
     private var expectedSample = -1L
     private var lastSaveMs = 0L
     private var avgEmbedMs = 0.0
@@ -117,8 +144,8 @@ class SpeakerTagger(
                         threshold = 0.4f,
                         minSilenceDuration = 0.3f,
                         minSpeechDuration = 0.25f,
-                        windowSize = 512,
-                        maxSpeechDuration = 8f,
+                        windowSize = VAD_WINDOW,
+                        maxSpeechDuration = MAX_SPEECH_S,
                     ),
                     sampleRate = MODEL_RATE,
                     numThreads = 1,
@@ -138,7 +165,9 @@ class SpeakerTagger(
         SpeakerStatus.update { it.copy(phase = SpeakerStatus.Phase.Running, voices = clusterer.count) }
         try {
             while (true) {
-                when (val job = queue.take()) {
+                val job = queue.take()
+                checkForgotten()
+                when (job) {
                     is Job.Stop -> break
                     is Job.Segment -> labels.onSegment(job.file, job.firstFrame)
                     is Job.Pcm -> process(job)
@@ -150,6 +179,7 @@ class SpeakerTagger(
             Log.e(TAG, "Speaker analysis stopped", t)
             SpeakerStatus.update { it.copy(phase = SpeakerStatus.Phase.Failed, error = t.message ?: t.javaClass.simpleName) }
         } finally {
+            checkForgotten()
             saveState()
             labels.close()
             runCatching { vad.release() }
@@ -165,12 +195,23 @@ class SpeakerTagger(
             handleSpeech()
             vad.reset()
             resampler.reset()
+            windowFill = 0
             origin = job.firstSample
         }
         expectedSample = job.firstSample + job.samples.size
         val input = FloatArray(job.samples.size) { job.samples[it] / 32768f }
         val x16 = resampler.process(input)
-        if (x16.isNotEmpty()) vad.acceptWaveform(x16)
+        var i = 0
+        while (i < x16.size) {
+            val n = minOf(VAD_WINDOW - windowFill, x16.size - i)
+            System.arraycopy(x16, i, window, windowFill, n)
+            windowFill += n
+            i += n
+            if (windowFill == VAD_WINDOW) {
+                vad.acceptWaveform(window.copyOf())
+                windowFill = 0
+            }
+        }
         // Show what was just heard straight away; speakers are filled in when the speech ends.
         labels.write(
             frameOf(job.firstSample),
@@ -194,13 +235,20 @@ class SpeakerTagger(
             val bounds = IntArray(pieces + 1) { (it.toLong() * n / pieces).toInt() }
             val now = System.currentTimeMillis()
             val config = settings()
-            val pieceLabels = ByteArray(pieces) { p ->
+            val prints = List(pieces) { p ->
                 val a = bounds[p]
                 val b = bounds[p + 1]
-                if (b - a < MIN_PIECE_SAMPLES) return@ByteArray SpeakerLabels.SPEECH
-                val voiceprint = embed(samples.copyOfRange(a, b)) ?: return@ByteArray SpeakerLabels.SPEECH
-                val speaker = clusterer.assign(voiceprint, config.threshold, now)
-                SpeakerLabels.speaker(slots.slotFor(speaker, config.maxColors, now))
+                if (b - a < MIN_PIECE_SAMPLES) null else embed(samples.copyOfRange(a, b))?.let(Vectors::normalized)
+            }
+            val runs = groupRuns(prints, CHANGE_SIMILARITY)
+            val pieceLabels = ByteArray(pieces) { SpeakerLabels.SPEECH } // too short to tell who
+            for (run in 0..(runs.maxOrNull() ?: -1)) {
+                val members = runs.indices.filter { runs[it] == run }
+                val sum = FloatArray(prints[members.first()]!!.size)
+                for (p in members) prints[p]!!.forEachIndexed { k, v -> sum[k] += v }
+                val speaker = clusterer.assign(sum, config.threshold, now)
+                val label = SpeakerLabels.speaker(slots.slotFor(speaker, config.maxColors, now))
+                for (p in members) pieceLabels[p] = label
             }
             smoothFlips(pieceLabels)
             for (p in 0 until pieces) {
@@ -225,6 +273,17 @@ class SpeakerTagger(
             val ms = (SystemClock.elapsedRealtime() - started).toDouble()
             avgEmbedMs = if (avgEmbedMs == 0.0) ms else avgEmbedMs * 0.9 + ms * 0.1
         }
+    }
+
+    /** Starts afresh if the user tapped Forget voices. */
+    private fun checkForgotten() {
+        val generation = VoiceMemory.current
+        if (generation == memoryGeneration) return
+        memoryGeneration = generation
+        clusterer.clear()
+        slots.clear()
+        saveState()
+        SpeakerStatus.update { it.copy(voices = 0) }
     }
 
     private fun frameOf(globalSample: Long): Long = globalSample / AudioConfig.SAMPLES_PER_FRAME
@@ -261,15 +320,51 @@ class SpeakerTagger(
         const val VAD_MODEL = "ml/silero_vad_v5.onnx"
         const val SPEAKER_MODEL = "ml/speaker_campplus.onnx"
         const val MODEL_RATE = 16_000
-        // 0.40 separated every voice in the Python prototype, but the app merged a child-like and an adult
-        // voice at 0.40 on a real-room recording; 0.45 separates them. Splitting one voice into two colours
-        // is less harmful here than merging two people, so lean towards "more speakers".
-        const val DEFAULT_THRESHOLD = 0.45f
 
+        /**
+         * How similar a run of speech must be to a known voice to count as that person. Tuned with
+         * tools/speaker-eval on both test recordings: 0.50 separates all 3 voices of the room recording
+         * (0.45 merges the child-like voice with an adult) and keeps the 8-voice conversation pure,
+         * with a few voices getting a second colour. Splitting one person into two colours is less
+         * harmful here than merging two people.
+         */
+        const val DEFAULT_THRESHOLD = 0.50f
+        const val MIN_THRESHOLD = 0.40f
+        const val MAX_THRESHOLD = 0.60f
+
+        /** Below this, the next 1.5 s sounds like someone else (same voice: ~0.55-0.85; a change: ~0.25-0.40). */
+        internal const val CHANGE_SIMILARITY = 0.40f
+
+        private const val VAD_WINDOW = 512
+        /** Speech is cut after this long even without a pause, so colours appear within a few seconds. */
+        private const val MAX_SPEECH_S = 5f
         private const val PIECE_SAMPLES = MODEL_RATE * 3 / 2 // 1.5 s per voiceprint
         private const val MIN_PIECE_SAMPLES = MODEL_RATE / 2 // shorter than 0.5 s: too little to tell who
         private const val QUEUE_SIZE = 256 // ~12 s of audio
         private const val SAVE_INTERVAL_MS = 5 * 60_000L
+
+        /**
+         * Splits a stretch of speech into runs of one voice. Each voiceprint joins the run before it if it
+         * is at least [change] similar to that run's average, otherwise it starts a new run. Returns the
+         * run number per voiceprint, or -1 where there is none (too short).
+         */
+        internal fun groupRuns(prints: List<FloatArray?>, change: Float): IntArray {
+            val runs = IntArray(prints.size) { -1 }
+            var run = -1
+            var sum: FloatArray? = null
+            for ((i, print) in prints.withIndex()) {
+                if (print == null) continue
+                val current = sum
+                if (current != null && Vectors.similarity(print, current) >= change) {
+                    for (k in current.indices) current[k] += print[k]
+                } else {
+                    run++
+                    sum = print.copyOf()
+                }
+                runs[i] = run
+            }
+            return runs
+        }
 
         /** A single voiceprint that disagrees with the same speaker on both sides is most likely wrong. */
         internal fun smoothFlips(labels: ByteArray) {

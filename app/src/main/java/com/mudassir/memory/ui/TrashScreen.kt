@@ -3,6 +3,7 @@ package com.mudassir.memory.ui
 import android.app.Application
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
@@ -15,11 +16,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -30,6 +33,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -97,6 +101,14 @@ class TrashViewModel(application: Application) : AndroidViewModel(application) {
         loaded = true
     }
 
+    fun deleteBlock(block: TrashBlock) {
+        app.scope.launch {
+            val freed = withContext(Dispatchers.IO) { app.store.deleteTrashBlock(block.startMs, app.prefs.blockMs) }
+            load()
+            _messages.emit("Deleted · ${Fmt.bytes(freed)} freed")
+        }
+    }
+
     fun emptyTrash() {
         if (emptying) return
         emptying = true
@@ -121,6 +133,7 @@ fun TrashScreen(
     val context = LocalContext.current
     val formatter = remember { TimeFormatter(context) }
     var confirmEmpty by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf<TrashBlock?>(null) }
     val hours = Fmt.hours(vm.audioMs / 3_600_000.0)
 
     LazyColumn(
@@ -192,12 +205,37 @@ fun TrashScreen(
                     },
                     supportingContent = { Text("${Fmt.span(block.audioMs)} · ${Fmt.bytes(block.bytes)}") },
                     trailingContent = {
-                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "Open to clip")
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = { confirmDelete = block }) {
+                                Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete this block")
+                            }
+                            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "Open to clip")
+                        }
                     },
                     modifier = Modifier.clickable { onOpenBlock(block) },
                 )
             }
         }
+    }
+
+    confirmDelete?.let { block ->
+        AlertDialog(
+            onDismissRequest = { confirmDelete = null },
+            title = { Text("Delete this block?") },
+            text = {
+                Text(
+                    "${formatter.relativeDay(block.startMs)}, ${formatter.time(block.startMs, false)}–${formatter.time(block.endMs, false)} " +
+                        "(${Fmt.span(block.audioMs)}, ${Fmt.bytes(block.bytes)}) is deleted permanently. Clips you've saved from it aren't affected.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDelete = null
+                    vm.deleteBlock(block)
+                }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("Cancel") } },
+        )
     }
 
     if (confirmEmpty) {

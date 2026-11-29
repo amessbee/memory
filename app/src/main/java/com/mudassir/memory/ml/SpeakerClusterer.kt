@@ -18,12 +18,12 @@ class SpeakerClusterer(private val maxSpeakers: Int = 64) {
 
     /** Returns the speaker id for [embedding]. Higher [threshold] = voices must match more closely. */
     fun assign(embedding: FloatArray, threshold: Float, nowMs: Long): Int {
-        val e = normalized(embedding)
+        val e = Vectors.normalized(embedding)
         var best: Speaker? = null
         var bestSim = -2f
         for (s in speakers) {
             if (s.centroid.size != e.size) continue
-            val sim = dot(s.centroid, e)
+            val sim = Vectors.dot(s.centroid, e)
             if (sim > bestSim) {
                 bestSim = sim
                 best = s
@@ -32,7 +32,7 @@ class SpeakerClusterer(private val maxSpeakers: Int = 64) {
         if (best != null && bestSim >= threshold) {
             // Running mean, capped so a voice can drift slowly (colds, growing kids).
             val w = minOf(best.weight, MAX_WEIGHT).toFloat()
-            best.centroid = normalized(FloatArray(e.size) { best.centroid[it] * w + e[it] })
+            best.centroid = Vectors.normalized(FloatArray(e.size) { best.centroid[it] * w + e[it] })
             best.weight++
             best.lastHeardMs = nowMs
             return best.id
@@ -42,6 +42,9 @@ class SpeakerClusterer(private val maxSpeakers: Int = 64) {
         speakers += speaker
         return speaker.id
     }
+
+    /** Forgets every known voice (ids keep counting up, so old colours aren't mixed up with new voices). */
+    fun clear() = speakers.clear()
 
     fun save(out: DataOutputStream) {
         out.writeInt(VERSION)
@@ -72,18 +75,24 @@ class SpeakerClusterer(private val maxSpeakers: Int = 64) {
     private companion object {
         const val VERSION = 1
         const val MAX_WEIGHT = 50
-
-        fun dot(a: FloatArray, b: FloatArray): Float {
-            var s = 0f
-            for (i in a.indices) s += a[i] * b[i]
-            return s
-        }
-
-        fun normalized(v: FloatArray): FloatArray {
-            val norm = sqrt(dot(v, v)).coerceAtLeast(1e-9f)
-            return FloatArray(v.size) { v[it] / norm }
-        }
     }
+}
+
+internal object Vectors {
+    fun dot(a: FloatArray, b: FloatArray): Float {
+        var s = 0f
+        for (i in a.indices) s += a[i] * b[i]
+        return s
+    }
+
+    fun normalized(v: FloatArray): FloatArray {
+        val norm = sqrt(dot(v, v)).coerceAtLeast(1e-9f)
+        return FloatArray(v.size) { v[it] / norm }
+    }
+
+    /** Cosine similarity. */
+    fun similarity(a: FloatArray, b: FloatArray): Float =
+        dot(a, b) / (sqrt(dot(a, a)) * sqrt(dot(b, b))).coerceAtLeast(1e-9f)
 }
 
 /**
@@ -107,6 +116,11 @@ class ColorSlots {
         owner[slot] = speakerId
         lastUsed[slot] = nowMs
         return slot
+    }
+
+    fun clear() {
+        owner.clear()
+        lastUsed.clear()
     }
 
     fun save(out: DataOutputStream) {

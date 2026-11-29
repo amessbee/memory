@@ -3,6 +3,10 @@
 Usage: python diarize.py <model.onnx> [threshold ...]
 Builds a test conversation (synthetic + real voices over background music), runs the pipeline at
 44.1 kHz input like the app, and reports VAD quality and speaker purity/coverage.
+
+This is the first prototype, used to pick the models: it matches every 1.5 s voiceprint on its own.
+The app now averages consecutive voiceprints of one voice before matching; score_fixtures.py runs
+exactly the app's steps and is what the default threshold was tuned with.
 """
 import glob
 import os
