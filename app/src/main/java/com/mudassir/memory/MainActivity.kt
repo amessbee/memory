@@ -53,7 +53,11 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mudassir.memory.audio.RetentionHold
 import com.mudassir.memory.service.RecorderService
 import com.mudassir.memory.service.RecorderStatus
+import com.mudassir.memory.data.ClipNames
 import com.mudassir.memory.ui.ClipViewModel
+import com.mudassir.memory.ui.EditTarget
+import com.mudassir.memory.ui.EditorScreen
+import com.mudassir.memory.ui.EditorViewModel
 import com.mudassir.memory.ui.MemoryTheme
 import com.mudassir.memory.ui.RecordScreen
 import com.mudassir.memory.ui.SavedScreen
@@ -119,6 +123,7 @@ private fun MemoryRoot(requestedTab: MutableState<String?>) {
     val clipVm: ClipViewModel = viewModel()
     val savedVm: SavedViewModel = viewModel()
     val trashVm: TrashViewModel = viewModel()
+    val editorVm: EditorViewModel = viewModel()
     val lifecycleOwner = LocalLifecycleOwner.current
     val status by RecorderStatus.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
@@ -167,6 +172,15 @@ private fun MemoryRoot(requestedTab: MutableState<String?>) {
         onStopOrDispose { }
     }
 
+    if (editorVm.isOpen) {
+        EditorScreen(editorVm)
+        return
+    }
+    val openEditor: (EditTarget) -> Unit = { target ->
+        clipVm.stopPlayback()
+        editorVm.open(target)
+    }
+
     Scaffold(
         topBar = { TopAppBar(title = { Text(if (tab == Tab.Record.ordinal) "Memory" else Tab.entries[tab].label) }) },
         snackbarHost = { SnackbarHost(snackbar) },
@@ -200,9 +214,10 @@ private fun MemoryRoot(requestedTab: MutableState<String?>) {
                 onStart = requestStart,
                 onStop = { confirmStop = true },
                 onOpenTrash = { tab = Tab.Trash.ordinal },
+                onEdit = { from, to -> openEditor(EditTarget.Recording(from, to, ClipNames.default(from))) },
                 contentPadding = padding,
             )
-            Tab.Saved -> SavedScreen(savedVm, padding)
+            Tab.Saved -> SavedScreen(savedVm, padding, onEdit = { openEditor(EditTarget.Saved(it)) })
             Tab.Trash -> TrashScreen(
                 vm = trashVm,
                 blockMinutes = blockMinutes,
@@ -210,6 +225,7 @@ private fun MemoryRoot(requestedTab: MutableState<String?>) {
                     clipVm.openTrashBlock(block.startMs, block.endMs)
                     tab = Tab.Record.ordinal
                 },
+                onEditBlock = { block -> openEditor(EditTarget.Recording(block.startMs, block.endMs, ClipNames.default(block.startMs))) },
                 contentPadding = padding,
             )
             Tab.Settings -> SettingsScreen(padding, onMessage = { scope.launch { snackbar.showSnackbar(it) } })

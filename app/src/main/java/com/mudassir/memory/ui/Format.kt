@@ -61,6 +61,22 @@ object Fmt {
         }
     }
 
+    /** To a tenth of a second, for editing: "3.2 s", "1:05.3". */
+    fun preciseDuration(ms: Long): String {
+        val tenths = ((ms + 50) / 100).coerceAtLeast(0)
+        val s = tenths / 10
+        return if (s < 60) String.format(Locale.US, "%d.%d s", s, tenths % 10) else String.format(Locale.US, "%d:%02d.%d", s / 60, s % 60, tenths % 10)
+    }
+
+    /** A position within a clip: "0:05", "12:30", "1:02:03". */
+    fun clock(ms: Long): String {
+        val total = (ms / 1000).coerceAtLeast(0)
+        val h = total / 3600
+        val m = (total % 3600) / 60
+        val s = total % 60
+        return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s) else String.format(Locale.US, "%d:%02d", m, s)
+    }
+
     /** Rough span for labels: "45 s", "2 min", "1 h". */
     fun span(ms: Long): String = when {
         ms >= 3_600_000 -> "${(ms + 1_800_000) / 3_600_000} h"

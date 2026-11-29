@@ -15,6 +15,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material3.AlertDialog
@@ -128,6 +129,7 @@ fun TrashScreen(
     vm: TrashViewModel,
     blockMinutes: Int,
     onOpenBlock: (TrashBlock) -> Unit,
+    onEditBlock: (TrashBlock) -> Unit,
     contentPadding: PaddingValues,
 ) {
     val context = LocalContext.current
@@ -170,7 +172,7 @@ fun TrashScreen(
                     }
                     Text(
                         "Audio older than the last $blockMinutes–${blockMinutes * 2} minutes moves here instead of being deleted. " +
-                            "Tap a block to listen and save clips from it. Nothing here is deleted until you empty the trash.",
+                            "Tap a block to listen and save clips from it, or ✂ to edit it. Nothing here is deleted until you empty the trash.",
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     Button(
@@ -208,6 +210,9 @@ fun TrashScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             IconButton(onClick = { confirmDelete = block }) {
                                 Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete this block")
+                            }
+                            IconButton(onClick = { onEditBlock(block) }) {
+                                Icon(Icons.Filled.ContentCut, contentDescription = "Edit this block")
                             }
                             Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "Open to clip")
                         }

@@ -21,8 +21,14 @@ An Android app that records all the time and keeps only the last 30–60 minutes
     - Chips select the last 1 or 5 min, or a whole block, for example the full previous block or the current one so far.
     - **Play** and **Save** stay pinned at the bottom of the screen. Save asks for a name. Saved ranges are marked in green, and you can save as many sub-ranges as you like.
     - Time when nothing was recorded (recording off, app stopped) is hatched and labelled *Not recording*.
-- **Saved tab:** play, share (WhatsApp, etc.), rename, delete.
-- **Speaker colours** (Settings, on by default): the waveform is drawn as smooth curves, coloured by who is speaking. Music and background noise are faint grey; speech that isn't attributed yet is neutral; each voice gets its own colour, at most 12 at a time (adjustable 2–12). When a new voice needs a colour and all are taken, it gets the one unused the longest. A "Telling voices apart" slider trades merging similar voices against splitting one voice into two colours, and **Forget voices** starts afresh. Colours appear when someone pauses, or after 5 s of non-stop talking. They can pause while Battery Saver is on, if you choose (recording carries on).
+- **Saved tab:** play and pause, drag the bar to jump anywhere, share (WhatsApp, etc.), rename, edit, delete.
+- **Editor** (Saved → ⋮ → Edit, ✂ on a Trash block, or the edit button next to Play/Save on the Record tab):
+  - Play, pause, ±5 s, tap the waveform to move the playhead, pinch to zoom down to half a second, and listen at 0.5×–2× without changing the audio.
+  - Select with the round handles. **Delete**, **Keep only this**, **Copy** and **Paste at playhead**, **Silence**, **Reverse**.
+  - Sound: **Volume** (±20 dB, peaks kept from distorting), **Normalize**, **Even out loudness** (brings quiet speech up), **Reduce noise** (learns steady hiss or hum from the quietest moments), **Fade in/out**, **Speed** (0.5×–2×, voices keep their pitch) and **Pitch** (±12 semitones, length unchanged).
+  - Undo and redo (100 steps). Save as a new clip, or replace the original.
+  - Long audio is fine: it's decoded once into a scratch file and edits only rearrange pieces of it, so a 30-minute block doesn't sit in memory. Effects run in chunks.
+- **Speaker colours** (Settings, on by default): the waveform is a simple line graph of loudness, coloured by who is speaking. Music and background noise are faint grey; speech that isn't attributed yet is neutral; each voice gets its own colour, at most 12 at a time (adjustable 2–12). When a new voice needs a colour and all are taken, it gets the one unused the longest. A "Telling voices apart" slider trades merging similar voices against splitting one voice into two colours, and **Forget voices** starts afresh. Colours appear when someone pauses, or after 5 s of non-stop talking. They can pause while Battery Saver is on, if you choose (recording carries on).
   - **Fully on the phone.** Two small speech models are built into the app: Silero VAD finds speech, and 3D-Speaker CAM++ turns each 1.5 s of speech into a voiceprint. Consecutive voiceprints that sound alike are averaged into one per stretch of talking, which tells voices apart far better than 1.5 s alone, and each stretch is matched to the voices heard before. The app has **no INTERNET permission**, so it can't send audio anywhere.
   - On a Galaxy A07 it analyses audio about 15× faster than real time (about 95 ms per voiceprint), on one low-priority thread. If it ever falls behind, it skips audio rather than slowing the recording.
 - **Trash tab:** older blocks, by day. Open one to listen and clip, delete one block, or empty the whole trash.
@@ -71,13 +77,14 @@ AAC-LC, 44.1 kHz mono, 96 kbps (about 43 MB per hour, roughly 1 GB per day in th
 | `data/ClipExporter.kt`, `SavedClips.kt` | Range → `.m4a` (MediaMuxer) → MediaStore |
 | `data/BugReport.kt` | Crash log, and the shareable bug report (log + crashes, no audio) |
 | `service/` | Foreground service, notification actions, boot receiver, Quick Settings tile |
+| `edit/` | The editor: `PcmSource` (scratch audio files, memory-mapped), `AudioDoc` (the edited audio as pieces of those), `Effects` (volume, loudness, fades, WSOLA speed and pitch, spectral noise reduction), `Renderer`, `AudioCodec` (decode to PCM, encode to .m4a), `EditorPlayer` (AudioTrack) |
 | `ml/` | Speaker colours: `SpeakerTagger` (VAD → voiceprints → speakers, background thread), `SpeakerClusterer` + `ColorSlots` (grouping, colour reuse), `Resampler` (44.1 → 16 kHz), `LabelWriter` (`.spk` files, one byte per frame) |
 | `ui/` | Compose screens; `Waveforms.kt` has the editor gestures and the speaker-coloured curves |
 | `tools/speaker-eval/` | Python prototype used to choose the models; `score_fixtures.py` runs the app's exact steps to tune the threshold |
 
-Unit tests (`./gradlew testDebugUnitTest`) cover ADTS framing, block alignment, moving to, deleting from and emptying the trash, the reminder rules, range extraction, gaps and incremental loading, the resampler, grouping voiceprints into runs and speakers, forgetting voices, colour reuse and label files.
+Unit tests (`./gradlew testDebugUnitTest`) cover ADTS framing, block alignment, moving to, deleting from and emptying the trash, the reminder rules, range extraction, gaps and incremental loading, the resampler, grouping voiceprints into runs and speakers, forgetting voices, colour reuse and label files, and the editor: cutting and pasting pieces, waveform peaks, and every effect (length, pitch and level checks).
 
-`app/src/androidTest/.../SpeakerTaggerDeviceTest.kt` runs the real models on a phone (or an arm64 emulator) and scores them on a test conversation and a room recording. The test audio isn't in git (see `tools/speaker-eval/`), and the test skips without it. Install with `adb install -r` and run with `adb shell am instrument -w com.mudassir.memory.test/androidx.test.runner.AndroidJUnitRunner`. Don't use `connectedAndroidTest`: it uninstalls the app afterwards, which deletes the recorded buffer.
+`app/src/androidTest/.../SpeakerTaggerDeviceTest.kt` runs the real models on a phone (or an arm64 emulator) and scores them on a test conversation and a room recording. `AudioCodecDeviceTest` checks the editor's save and open path on the real codecs and logs how fast they are. The test audio isn't in git (see `tools/speaker-eval/`), and the test skips without it. Install with `adb install -r` and run with `adb shell am instrument -w com.mudassir.memory.test/androidx.test.runner.AndroidJUnitRunner`. Don't use `connectedAndroidTest`: it uninstalls the app afterwards, which deletes the recorded buffer.
 
 ## Third-party components
 

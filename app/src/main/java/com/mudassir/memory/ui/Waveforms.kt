@@ -2,6 +2,7 @@ package com.mudassir.memory.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
@@ -26,6 +27,8 @@ import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
@@ -38,32 +41,34 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mudassir.memory.audio.Blocks
-import com.mudassir.memory.audio.Timeline
+import com.mudassir.memory.audio.WaveData
 import java.util.TimeZone
 import kotlin.math.abs
 import kotlin.math.max
 
 /**
- * Draws the waveform as smooth mirrored curves, one per run of the same [labels] value (a speaker,
- * background, ...), so each voice reads as its own coloured shape. Buckets with peak < 0 (nothing
- * recorded) are left empty.
+ * Draws loudness as a simple line graph: one point per bucket, quiet at the bottom, loud at the top.
+ * Each run of the same [labels] value (a speaker, background...) is drawn in its colour. Buckets with
+ * peak < 0 (nothing recorded) break the line.
  */
-private fun DrawScope.drawVoiceCurves(
+internal fun DrawScope.drawLevelLine(
     peaks: FloatArray,
-    labels: ByteArray,
+    labels: ByteArray?,
     top: Float,
     height: Float,
+    strokeWidth: Float,
     isSelected: (x: Float) -> Boolean,
     colorFor: (label: Int, selected: Boolean) -> Color,
 ) {
     val n = peaks.size
     if (n == 0) return
     val bucket = size.width / n
-    val mid = top + height / 2
-    val maxHalf = (height - 6f) / 2
-    fun half(i: Int) = max(1f, peaks[i] * maxHalf)
-    fun centre(i: Int) = (i + 0.5f) * bucket
-    fun label(i: Int) = if (i < labels.size) labels[i].toInt() and 0xFF else 0
+    val bottom = top + height - strokeWidth / 2
+    val usable = height - strokeWidth
+    val stroke = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round)
+    fun x(i: Int) = (i + 0.5f) * bucket
+    fun y(i: Int) = bottom - peaks[i].coerceIn(0f, 1f) * usable
+    fun label(i: Int) = if (labels != null && i < labels.size) labels[i].toInt() and 0xFF else 0
 
     var i = 0
     while (i < n) {
@@ -72,29 +77,20 @@ private fun DrawScope.drawVoiceCurves(
             continue
         }
         val runLabel = label(i)
-        val selected = isSelected(centre(i))
+        val selected = isSelected(x(i))
         var j = i
-        while (j + 1 < n && peaks[j + 1] >= 0f && label(j + 1) == runLabel && isSelected(centre(j + 1)) == selected) j++
-
-        val x0 = i * bucket
-        val x1 = (j + 1) * bucket
+        while (j + 1 < n && peaks[j + 1] >= 0f && label(j + 1) == runLabel && isSelected(x(j + 1)) == selected) j++
         val path = Path()
-        // Top edge, left to right: quadratic curves through the bucket centres.
-        path.moveTo(x0, mid - half(i))
-        for (k in i..j) {
-            val endX = if (k < j) (centre(k) + centre(k + 1)) / 2 else x1
-            val endY = if (k < j) mid - (half(k) + half(k + 1)) / 2 else mid - half(k)
-            path.quadraticTo(centre(k), mid - half(k), endX, endY)
+        val joinsPrevious = i > 0 && peaks[i - 1] >= 0f
+        if (joinsPrevious) {
+            path.moveTo(x(i - 1), y(i - 1))
+            path.lineTo(x(i), y(i))
+        } else {
+            path.moveTo(x(i), y(i))
         }
-        // Bottom edge, right to left: the mirror image.
-        path.lineTo(x1, mid + half(j))
-        for (k in j downTo i) {
-            val endX = if (k > i) (centre(k) + centre(k - 1)) / 2 else x0
-            val endY = if (k > i) mid + (half(k) + half(k - 1)) / 2 else mid + half(k)
-            path.quadraticTo(centre(k), mid + half(k), endX, endY)
-        }
-        path.close()
-        drawPath(path, colorFor(runLabel, selected))
+        for (k in i + 1..j) path.lineTo(x(k), y(k))
+        if (i == j && !joinsPrevious) path.lineTo(x(i) + bucket / 2, y(i)) // a lone point still shows
+        drawPath(path, colorFor(runLabel, selected), style = stroke)
         i = j + 1
     }
 }
@@ -107,9 +103,9 @@ private val TICK_STEPS = longArrayOf(
 private fun tickStep(spanMs: Long, maxTicks: Int): Long =
     TICK_STEPS.firstOrNull { spanMs / it <= maxTicks } ?: TICK_STEPS.last()
 
-/** First tick at or after [fromMs], aligned to the local wall clock. */
-private fun firstTick(fromMs: Long, step: Long): Long {
-    val offset = TimeZone.getDefault().getOffset(fromMs).toLong()
+/** First tick at or after [fromMs], aligned to the local wall clock (or to 0 for times within a clip). */
+private fun firstTick(fromMs: Long, step: Long, clock: Boolean): Long {
+    val offset = if (clock) TimeZone.getDefault().getOffset(fromMs).toLong() else 0L
     val aligned = Math.floorDiv(fromMs + offset, step) * step - offset
     return if (aligned < fromMs) aligned + step else aligned
 }
@@ -158,14 +154,15 @@ private enum class Drag { Undecided, Start, End, Pan, Zoom }
  */
 @Composable
 fun DetailWaveform(
-    timeline: Timeline,
+    data: WaveData,
     viewStart: Long,
     viewEnd: Long,
     selStart: Long,
     selEnd: Long,
     playheadMs: Long?,
     savedRanges: List<LongRange>,
-    formatter: TimeFormatter,
+    tickLabel: (timeMs: Long, seconds: Boolean) -> String,
+    clockTicks: Boolean,
     onPan: (Long) -> Unit,
     onZoom: (Float, Long) -> Unit,
     onSelectionStart: (Long) -> Unit,
@@ -177,11 +174,11 @@ fun DetailWaveform(
     val textMeasurer = rememberTextMeasurer()
     val density = LocalDensity.current
     var widthPx by remember { mutableIntStateOf(0) }
-    val bucketPx = with(density) { 2.dp.toPx() }
+    val bucketPx = with(density) { 3.dp.toPx() }
     val buckets = if (widthPx > 0) (widthPx / bucketPx).toInt().coerceAtLeast(1) else 0
-    val peaks = remember(timeline, viewStart, viewEnd, buckets) { timeline.peaks(viewStart, viewEnd, buckets) }
-    val labels = remember(timeline, viewStart, viewEnd, buckets) { timeline.labels(viewStart, viewEnd, buckets) }
-    val gaps = remember(timeline, viewStart, viewEnd) { timeline.gaps(viewStart, viewEnd) }
+    val peaks = remember(data, viewStart, viewEnd, buckets) { data.peaks(viewStart, viewEnd, buckets) }
+    val labels = remember(data, viewStart, viewEnd, buckets) { data.labels(viewStart, viewEnd, buckets) }
+    val gaps = remember(data, viewStart, viewEnd) { data.gaps(viewStart, viewEnd) }
     val labelStyle = TextStyle(color = colors.onSurfaceVariant, fontSize = 10.sp)
     val gapStyle = TextStyle(color = colors.onSurfaceVariant, fontSize = 12.sp)
 
@@ -196,6 +193,8 @@ fun DetailWaveform(
     Canvas(
         modifier
             .clipToBounds()
+            // A handle at the screen edge must be draggable, not start Android's back swipe.
+            .systemGestureExclusion()
             // Kept as a texture and redrawn only when the waveform changes, not with every frame of the screen.
             .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
             .onSizeChanged { widthPx = it.width }
@@ -305,19 +304,20 @@ fun DetailWaveform(
 
         val step = tickStep(viewEnd - viewStart, 4)
         val showSeconds = step < 60_000
-        var t = firstTick(viewStart, step)
+        var t = firstTick(viewStart, step, clockTicks)
         while (t < viewEnd) {
             val tx = x(t)
             drawLine(colors.outlineVariant, Offset(tx, waveTop), Offset(tx, waveBottom), strokeWidth = 1f)
-            drawTickLabel(textMeasurer, formatter.tick(t, showSeconds), tx, labelStyle)
+            drawTickLabel(textMeasurer, tickLabel(t, showSeconds), tx, labelStyle)
             t += step
         }
 
-        drawVoiceCurves(
+        drawLevelLine(
             peaks = peaks,
             labels = labels,
-            top = waveTop,
-            height = waveHeight,
+            top = waveTop + 4.dp.toPx(),
+            height = waveHeight - 8.dp.toPx(),
+            strokeWidth = 2.dp.toPx(),
             isSelected = { it in sx..ex },
             colorFor = { label, selected -> SpeakerPalette.colorFor(label, selected, colors) },
         )
@@ -345,14 +345,17 @@ fun DetailWaveform(
 /** Whole buffer at a glance. Shows block boundaries and the zoomed window; tap or drag to jump. */
 @Composable
 fun OverviewStrip(
-    timeline: Timeline,
+    data: WaveData,
+    from: Long,
+    to: Long,
     viewStart: Long,
     viewEnd: Long,
     selStart: Long,
     selEnd: Long,
-    blockMs: Long,
+    /** Draws a line at each clock-aligned block boundary, or none when null. */
+    blockMs: Long?,
     savedRanges: List<LongRange>,
-    formatter: TimeFormatter,
+    tickLabel: (timeMs: Long) -> String,
     onSeek: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -360,12 +363,10 @@ fun OverviewStrip(
     val textMeasurer = rememberTextMeasurer()
     val density = LocalDensity.current
     var widthPx by remember { mutableIntStateOf(0) }
-    val from = timeline.startMs
-    val to = max(timeline.endMs, timeline.startMs + 60_000)
     val buckets = if (widthPx > 0) (widthPx / with(density) { 2.dp.toPx() }).toInt().coerceAtLeast(1) else 0
-    val peaks = remember(timeline, buckets) { timeline.peaks(from, to, buckets) }
-    val labels = remember(timeline, buckets) { timeline.labels(from, to, buckets) }
-    val gaps = remember(timeline) { timeline.gaps(from, to) }
+    val peaks = remember(data, from, to, buckets) { data.peaks(from, to, buckets) }
+    val labels = remember(data, from, to, buckets) { data.labels(from, to, buckets) }
+    val gaps = remember(data, from, to) { data.gaps(from, to) }
     val labelStyle = TextStyle(color = colors.onSurfaceVariant, fontSize = 10.sp)
 
     val range by rememberUpdatedState(from to to)
@@ -396,7 +397,6 @@ fun OverviewStrip(
             val h = size.height
             val top = 14.dp.toPx()
             val barsHeight = h - top
-            val mid = top + barsHeight / 2
             val span = (to - from).coerceAtLeast(1L).toFloat()
             fun x(t: Long): Float = (t - from) / span * w
 
@@ -408,37 +408,39 @@ fun OverviewStrip(
                 drawHatch(gx0, gx1, top, barsHeight, colors.outlineVariant, 6.dp.toPx())
             }
 
-            if (peaks.isNotEmpty()) {
-                val barWidth = w / peaks.size
-                for (i in peaks.indices) {
-                    val v = peaks[i]
-                    if (v < 0f) continue
-                    val cx = (i + 0.5f) * barWidth
-                    val barHeight = max(1.5f, v * (barsHeight - 4f))
-                    val label = labels.getOrElse(i) { 0 }.toInt() and 0xFF
-                    drawLine(
-                        if (label == 0) colors.onSurfaceVariant.copy(alpha = 0.6f) else SpeakerPalette.colorFor(label, false, colors),
-                        Offset(cx, mid - barHeight / 2),
-                        Offset(cx, mid + barHeight / 2),
-                        strokeWidth = barWidth * 0.7f,
-                    )
-                }
-            }
+            drawLevelLine(
+                peaks = peaks,
+                labels = labels,
+                top = top + 2.dp.toPx(),
+                height = barsHeight - 4.dp.toPx(),
+                strokeWidth = 1.5.dp.toPx(),
+                isSelected = { false },
+                colorFor = { label, _ ->
+                    if (label == 0) colors.onSurfaceVariant.copy(alpha = 0.75f) else SpeakerPalette.colorFor(label, true, colors)
+                },
+            )
 
             // Start label, then block boundaries: a line each while they're far enough apart to tell apart,
             // and a label wherever it doesn't run into the one before (the buffer can span many hours).
-            var labelsEnd = drawTickLabel(textMeasurer, formatter.tick(from, false), 0f, labelStyle) ?: 0f
-            val boundaryPx = blockMs / span * w
-            var boundary = Blocks.start(Blocks.index(from, blockMs) + 1, blockMs)
-            while (boundary < to) {
-                val bx = x(boundary)
-                if (boundaryPx >= 4.dp.toPx()) drawLine(colors.outline, Offset(bx, top), Offset(bx, h), strokeWidth = 1.5f)
-                val text = formatter.tick(boundary, false)
-                val left = tickLabelLeft(bx, textMeasurer.measure(text, labelStyle).size.width.toFloat(), w)
-                if (left != null && left > labelsEnd + 6.dp.toPx()) {
-                    labelsEnd = drawTickLabel(textMeasurer, text, bx, labelStyle) ?: labelsEnd
+            var labelsEnd = drawTickLabel(textMeasurer, tickLabel(from), 0f, labelStyle) ?: 0f
+            if (blockMs != null) {
+                val boundaryPx = blockMs / span * w
+                var boundary = Blocks.start(Blocks.index(from, blockMs) + 1, blockMs)
+                while (boundary < to) {
+                    val bx = x(boundary)
+                    if (boundaryPx >= 4.dp.toPx()) drawLine(colors.outline, Offset(bx, top), Offset(bx, h), strokeWidth = 1.5f)
+                    val text = tickLabel(boundary)
+                    val left = tickLabelLeft(bx, textMeasurer.measure(text, labelStyle).size.width.toFloat(), w)
+                    if (left != null && left > labelsEnd + 6.dp.toPx()) {
+                        labelsEnd = drawTickLabel(textMeasurer, text, bx, labelStyle) ?: labelsEnd
+                    }
+                    boundary += blockMs
                 }
-                boundary += blockMs
+            } else {
+                // Within a clip: its length at the far end.
+                val text = tickLabel(to)
+                val width = textMeasurer.measure(text, labelStyle).size.width.toFloat()
+                if (w - width > labelsEnd + 6.dp.toPx()) drawTickLabel(textMeasurer, text, w, labelStyle)
             }
 
             for (saved in savedRanges) {

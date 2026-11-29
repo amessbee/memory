@@ -54,6 +54,23 @@ object SavedClips {
         return SavedClip(uri, title, System.currentTimeMillis(), durationMs, source.length())
     }
 
+    /**
+     * Overwrites [clip]'s audio with [source] (the editor's "Replace original"). Android only lets an
+     * app overwrite files it created itself: throws [SecurityException] otherwise.
+     */
+    fun replace(context: Context, clip: SavedClip, source: File, durationMs: Long): SavedClip {
+        val resolver = context.contentResolver
+        // While pending, other apps don't see a half-written file; clearing it makes Android re-read the length.
+        resolver.update(clip.uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 1) }, null, null)
+        try {
+            val out = resolver.openOutputStream(clip.uri, "wt") ?: throw IOException("Could not write ${clip.name}")
+            out.use { stream -> source.inputStream().use { it.copyTo(stream) } }
+        } finally {
+            resolver.update(clip.uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+        }
+        return clip.copy(durationMs = durationMs, sizeBytes = source.length())
+    }
+
     fun query(context: Context): List<SavedClip> {
         val collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
         val projection = arrayOf(

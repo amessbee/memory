@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
 import androidx.compose.material3.AlertDialog
@@ -71,6 +72,7 @@ fun RecordScreen(
     onStart: () -> Unit,
     onStop: () -> Unit,
     onOpenTrash: () -> Unit,
+    onEdit: (fromMs: Long, toMs: Long) -> Unit,
     contentPadding: PaddingValues,
 ) {
     val context = LocalContext.current
@@ -111,7 +113,13 @@ fun RecordScreen(
             }
         }
         if (editing) {
-            SelectionBar(vm, formatter, onSave = { showSaveDialog = true }, modifier = Modifier.align(Alignment.BottomCenter))
+            SelectionBar(
+                vm,
+                formatter,
+                onSave = { showSaveDialog = true },
+                onEdit = { onEdit(vm.selStart, vm.selEnd) },
+                modifier = Modifier.align(Alignment.BottomCenter),
+            )
         }
     }
 
@@ -314,14 +322,16 @@ private fun ClipEditor(vm: ClipViewModel, formatter: TimeFormatter, onOpenTrash:
             }
 
             OverviewStrip(
-                timeline = timeline,
+                data = timeline,
+                from = timeline.startMs,
+                to = maxOf(timeline.endMs, timeline.startMs + 60_000),
                 viewStart = vm.viewStart,
                 viewEnd = vm.viewEnd,
                 selStart = vm.selStart,
                 selEnd = vm.selEnd,
                 blockMs = vm.blockMs,
                 savedRanges = savedRanges,
-                formatter = formatter,
+                tickLabel = { formatter.tick(it, false) },
                 onSeek = { vm.centerOn(it) },
                 modifier = Modifier
                     .fillMaxWidth()
@@ -329,14 +339,15 @@ private fun ClipEditor(vm: ClipViewModel, formatter: TimeFormatter, onOpenTrash:
             )
 
             DetailWaveform(
-                timeline = timeline,
+                data = timeline,
                 viewStart = vm.viewStart,
                 viewEnd = vm.viewEnd,
                 selStart = vm.selStart,
                 selEnd = vm.selEnd,
                 playheadMs = player.positionMs,
                 savedRanges = savedRanges,
-                formatter = formatter,
+                tickLabel = formatter::tick,
+                clockTicks = true,
                 onPan = { vm.pan(it) },
                 onZoom = { factor, anchor -> vm.zoom(factor, anchor) },
                 onSelectionStart = { vm.setSelectionStart(it) },
@@ -388,7 +399,13 @@ private val SELECTION_BAR_HEIGHT = 76.dp
 
 /** Always on screen while there's audio to clip, so Play and Save never scroll out of reach. */
 @Composable
-private fun SelectionBar(vm: ClipViewModel, formatter: TimeFormatter, onSave: () -> Unit, modifier: Modifier = Modifier) {
+private fun SelectionBar(
+    vm: ClipViewModel,
+    formatter: TimeFormatter,
+    onSave: () -> Unit,
+    onEdit: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val player = vm.player
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -410,6 +427,9 @@ private fun SelectionBar(vm: ClipViewModel, formatter: TimeFormatter, onSave: ()
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                 )
+            }
+            IconButton(onClick = onEdit, enabled = vm.selectionMs >= ClipViewModel.MIN_SELECTION_MS) {
+                Icon(Icons.Filled.Tune, contentDescription = "Edit the selection")
             }
             FilledTonalButton(onClick = { vm.togglePlaySelection() }, contentPadding = PaddingValues(horizontal = 14.dp)) {
                 Icon(if (player.active) Icons.Filled.Stop else Icons.Filled.PlayArrow, contentDescription = null)

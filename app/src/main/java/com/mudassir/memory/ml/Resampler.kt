@@ -5,8 +5,9 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * Streaming windowed-sinc resampler (e.g. 44.1 kHz recording to the 16 kHz the speech models use).
- * Low-passes at 90% of the output Nyquist frequency so higher sounds don't fold into the voice band.
+ * Streaming windowed-sinc resampler (e.g. 44.1 kHz recording to the 16 kHz the speech models use, or
+ * the editor's pitch shifting). Low-passes at 90% of the lower Nyquist frequency so higher sounds
+ * don't fold into the voice band.
  *
  * The rates are in a fixed ratio (44100:16000 = 441:160), so output samples fall on only `160`
  * different fractional positions; the filter for each is computed once.
@@ -23,7 +24,8 @@ class Resampler(inRate: Int, outRate: Int, private val halfTaps: Int = 16) {
 
     /** taps[phase][t] weights input sample (base + t - halfTaps + 1) for an output at base + phase/up. */
     private val taps: Array<FloatArray> = run {
-        val cutoff = 0.9 * outRate / inRate
+        // 90% of whichever Nyquist frequency is lower: the output's when downsampling, the input's when upsampling.
+        val cutoff = 0.9 * minOf(1.0, outRate.toDouble() / inRate)
         Array(up) { phase ->
             val frac = phase.toDouble() / up
             FloatArray(2 * halfTaps) { t ->

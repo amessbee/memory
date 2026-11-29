@@ -4,16 +4,17 @@ import android.app.Application
 import android.content.Intent
 import android.media.MediaPlayer
 import android.net.Uri
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
@@ -27,15 +28,15 @@ import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -62,9 +63,14 @@ class SavedViewModel(application: Application) : AndroidViewModel(application) {
         private set
     var loaded by mutableStateOf(false)
         private set
+    /** The clip loaded in the player (playing or paused), if any. */
     var playing by mutableStateOf<Uri?>(null)
         private set
-    var progress by mutableFloatStateOf(0f)
+    var paused by mutableStateOf(false)
+        private set
+    var positionMs by mutableLongStateOf(0L)
+        private set
+    var durationMs by mutableLongStateOf(0L)
         private set
 
     private var player: MediaPlayer? = null
@@ -77,8 +83,27 @@ class SavedViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Play, pause, or resume. */
     fun toggle(clip: SavedClip) {
-        if (playing == clip.uri) stop() else play(clip)
+        val mp = player
+        when {
+            playing != clip.uri || mp == null -> play(clip)
+            paused -> {
+                mp.start()
+                paused = false
+            }
+            else -> {
+                mp.pause()
+                paused = true
+            }
+        }
+    }
+
+    fun seekTo(fraction: Float) {
+        val mp = player ?: return
+        val target = (fraction.coerceIn(0f, 1f) * durationMs).toLong()
+        mp.seekTo(target, MediaPlayer.SEEK_CLOSEST)
+        positionMs = target
     }
 
     private fun play(clip: SavedClip) {
@@ -95,10 +120,12 @@ class SavedViewModel(application: Application) : AndroidViewModel(application) {
         mp.start()
         player = mp
         playing = clip.uri
-        progress = 0f
+        paused = false
+        positionMs = 0
+        durationMs = mp.duration.toLong().coerceAtLeast(1)
         ticker = viewModelScope.launch {
             while (isActive) {
-                progress = mp.currentPosition / mp.duration.coerceAtLeast(1).toFloat()
+                if (!paused) positionMs = mp.currentPosition.toLong()
                 delay(100)
             }
         }
@@ -113,7 +140,8 @@ class SavedViewModel(application: Application) : AndroidViewModel(application) {
         }
         player = null
         playing = null
-        progress = 0f
+        paused = false
+        positionMs = 0
     }
 
     fun rename(clip: SavedClip, name: String) {
@@ -135,7 +163,7 @@ class SavedViewModel(application: Application) : AndroidViewModel(application) {
 }
 
 @Composable
-fun SavedScreen(vm: SavedViewModel, contentPadding: PaddingValues) {
+fun SavedScreen(vm: SavedViewModel, contentPadding: PaddingValues, onEdit: (SavedClip) -> Unit) {
     val context = LocalContext.current
     val formatter = remember { TimeFormatter(context) }
     LifecycleResumeEffect(Unit) {
@@ -172,7 +200,8 @@ fun SavedScreen(vm: SavedViewModel, contentPadding: PaddingValues) {
             )
         }
         items(vm.clips, key = { it.uri.toString() }) { clip ->
-            val isPlaying = vm.playing == clip.uri
+            val isLoaded = vm.playing == clip.uri
+            val isPlaying = isLoaded && !vm.paused
             var menuOpen by remember { mutableStateOf(false) }
             ListItem(
                 leadingContent = {
@@ -185,11 +214,9 @@ fun SavedScreen(vm: SavedViewModel, contentPadding: PaddingValues) {
                 },
                 headlineContent = { Text(clip.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
                 supportingContent = {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column {
                         Text("${formatter.dayAndTime(clip.addedMs)} · ${Fmt.duration(clip.durationMs)}")
-                        if (isPlaying) {
-                            LinearProgressIndicator(progress = { vm.progress }, modifier = Modifier.fillMaxWidth())
-                        }
+                        if (isLoaded) SeekBar(vm)
                     }
                 },
                 trailingContent = {
@@ -206,6 +233,15 @@ fun SavedScreen(vm: SavedViewModel, contentPadding: PaddingValues) {
                                         .putExtra(Intent.EXTRA_STREAM, clip.uri)
                                         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                     context.startActivity(Intent.createChooser(send, clip.name))
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Edit") },
+                                leadingIcon = { Icon(Icons.Filled.ContentCut, contentDescription = null) },
+                                onClick = {
+                                    menuOpen = false
+                                    vm.stop()
+                                    onEdit(clip)
                                 },
                             )
                             DropdownMenuItem(
@@ -261,5 +297,32 @@ fun SavedScreen(vm: SavedViewModel, contentPadding: PaddingValues) {
             },
             dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel") } },
         )
+    }
+}
+
+/** Drag (or tap) to jump anywhere in the clip. */
+@Composable
+private fun SeekBar(vm: SavedViewModel) {
+    var dragging by remember { mutableStateOf<Float?>(null) }
+    val duration = vm.durationMs.coerceAtLeast(1)
+    val fraction = dragging ?: (vm.positionMs.toFloat() / duration)
+    Column {
+        Slider(
+            value = fraction.coerceIn(0f, 1f),
+            onValueChange = { dragging = it },
+            onValueChangeFinished = {
+                dragging?.let(vm::seekTo)
+                dragging = null
+            },
+            modifier = Modifier.height(32.dp),
+        )
+        Row {
+            Text(
+                Fmt.clock((fraction * duration).toLong()),
+                style = MaterialTheme.typography.labelSmall,
+                modifier = Modifier.weight(1f),
+            )
+            Text(Fmt.clock(duration), style = MaterialTheme.typography.labelSmall)
+        }
     }
 }

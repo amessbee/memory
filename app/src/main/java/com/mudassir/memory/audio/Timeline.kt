@@ -19,14 +19,14 @@ class SegmentLevels(
 }
 
 /** Snapshot of everything in the rolling buffer, with loudness for drawing waveforms. */
-class Timeline(val segments: List<SegmentLevels>) {
+class Timeline(val segments: List<SegmentLevels>) : WaveData {
     val isEmpty: Boolean get() = segments.isEmpty()
     val startMs: Long = segments.minOfOrNull { it.startMs } ?: 0L
     val endMs: Long = segments.maxOfOrNull { it.endMs } ?: 0L
     val durationMs: Long get() = endMs - startMs
 
     /** Peak loudness (0..1) per bucket across [fromMs, toMs); -1 where nothing was recorded. */
-    fun peaks(fromMs: Long, toMs: Long, buckets: Int): FloatArray {
+    override fun peaks(fromMs: Long, toMs: Long, buckets: Int): FloatArray {
         val out = FloatArray(buckets.coerceAtLeast(0)) { -1f }
         forEachBucket(fromMs, toMs, buckets) { seg, b, i0, i1 ->
             var peak = 0
@@ -44,7 +44,7 @@ class Timeline(val segments: List<SegmentLevels>) {
      * The [SpeakerLabels] value per bucket: the speaker heard most in it, else plain speech, else
      * background, else [SpeakerLabels.NONE] (not analysed).
      */
-    fun labels(fromMs: Long, toMs: Long, buckets: Int): ByteArray {
+    override fun labels(fromMs: Long, toMs: Long, buckets: Int): ByteArray {
         val out = ByteArray(buckets.coerceAtLeast(0))
         val counts = IntArray(SpeakerLabels.FIRST_SPEAKER + SpeakerLabels.MAX_COLORS)
         forEachBucket(fromMs, toMs, buckets) { seg, b, i0, i1 ->
@@ -74,7 +74,9 @@ class Timeline(val segments: List<SegmentLevels>) {
      * Stretches of at least [minMs] within [fromMs, toMs) where nothing was recorded (recording was
      * off, the app was stopped, the microphone was busy). Clipped to [fromMs, toMs).
      */
-    fun gaps(fromMs: Long, toMs: Long, minMs: Long = MIN_GAP_MS): List<LongRange> {
+    override fun gaps(fromMs: Long, toMs: Long): List<LongRange> = gaps(fromMs, toMs, MIN_GAP_MS)
+
+    fun gaps(fromMs: Long, toMs: Long, minMs: Long): List<LongRange> {
         val out = ArrayList<LongRange>()
         var lastEnd = Long.MIN_VALUE
         for (seg in segments.sortedBy { it.startMs }) {

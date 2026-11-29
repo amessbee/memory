@@ -55,8 +55,8 @@ android {
         applicationId = "com.mudassir.memory"
         minSdk = 29
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
         // The speech models' native code is large; this phone (and Apple-silicon emulators) are 64-bit ARM.
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

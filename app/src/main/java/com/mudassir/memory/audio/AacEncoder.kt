@@ -73,6 +73,36 @@ class AacEncoder(private val sampleRate: Int, private val channels: Int, bitRate
         }
     }
 
+    /** Encodes what's still buffered: call once after the last [encode]. */
+    fun finish(sink: (ByteArray, Int) -> Unit) {
+        var queued = false
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (System.nanoTime() < deadline) {
+            if (!queued) {
+                val index = codec.dequeueInputBuffer(10_000)
+                if (index >= 0) {
+                    codec.queueInputBuffer(index, 0, 0, presentationTimeUs(), MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                    queued = true
+                }
+            }
+            val index = codec.dequeueOutputBuffer(info, 10_000)
+            if (index < 0) continue
+            val end = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+            val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+            if (!isConfig && info.size > 0 && info.size + Adts.HEADER_SIZE <= Adts.MAX_FRAME_SIZE) {
+                codec.getOutputBuffer(index)?.let { out ->
+                    out.position(info.offset)
+                    out.limit(info.offset + info.size)
+                    Adts.writeHeader(frame, info.size, sampleRate, channels)
+                    out.get(frame, Adts.HEADER_SIZE, info.size)
+                    sink(frame, info.size + Adts.HEADER_SIZE)
+                }
+            }
+            codec.releaseOutputBuffer(index, false)
+            if (end) return
+        }
+    }
+
     fun release() {
         runCatching { codec.stop() }
         codec.release()
